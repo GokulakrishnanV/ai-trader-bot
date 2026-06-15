@@ -1,0 +1,13 @@
+[workspace]
+members = [
+    "crates/core",
+    "crates/config",
+    "crates/secrets",
+    "crates/telemetry",
+    "crates/datasource",
+    "crates/signal",
+    "crates/notify",
+    "crates/observer",
+    "bin/botd",
+]
+resolver = "2"

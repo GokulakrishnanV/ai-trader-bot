@@ -1,0 +1,11 @@
+[package]
+name = "botd"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "botd"
+path = "src/main.rs"
+
+[dependencies]
+telemetry = { path = "../../crates/telemetry" }

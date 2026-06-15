@@ -1,0 +1,6 @@
+/target
+*.age
+*.key
+secrets/
+.env
+.env.*
