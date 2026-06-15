@@ -1,6 +1,6 @@
 //! Telemetry initialisation. Call [`init`] once at startup before any logging.
 
-use tracing_subscriber::{fmt, EnvFilter};
+use tracing_subscriber::{EnvFilter, fmt};
 
 /// Initialise structured JSON logging via `tracing`.
 ///
@@ -11,8 +11,7 @@ pub fn init(default_filter: &str) {
     fmt()
         .json()
         .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new(default_filter)),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter)),
         )
         .init();
 }

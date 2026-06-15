@@ -1,4 +1,11 @@
 [package]
-name = "core"
+name = "bot_core"
 version = "0.1.0"
 edition = "2024"
+
+[dependencies]
+rust_decimal = { version = "1", features = ["serde"] }
+thiserror = "2"
+
+[dev-dependencies]
+rust_decimal_macros = "1"
