@@ -6,6 +6,8 @@ edition = "2024"
 [dependencies]
 rust_decimal = { version = "1", features = ["serde"] }
 thiserror = "2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 rust_decimal_macros = "1"
+trybuild = "1"

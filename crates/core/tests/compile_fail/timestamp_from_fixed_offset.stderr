@@ -1,0 +1,19 @@
+error[E0308]: mismatched types
+ --> tests/compile_fail/timestamp_from_fixed_offset.rs:7:35
+  |
+7 |     let _ts = Timestamp::from_utc(zoned);
+  |               ------------------- ^^^^^ expected `DateTime<Utc>`, found `DateTime<FixedOffset>`
+  |               |
+  |               arguments to this function are incorrect
+  |
+  = note: expected struct `DateTime<Utc>`
+             found struct `DateTime<FixedOffset>`
+note: associated function defined here
+ --> src/clock.rs
+  |
+  |     pub fn from_utc(dt: DateTime<Utc>) -> Self {
+  |            ^^^^^^^^
+help: call `Into::into` on this expression to convert `DateTime<FixedOffset>` into `DateTime<Utc>`
+  |
+7 |     let _ts = Timestamp::from_utc(zoned.into());
+  |                                        +++++++
