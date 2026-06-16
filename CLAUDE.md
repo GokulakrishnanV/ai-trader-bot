@@ -76,6 +76,25 @@ Anything reachable by a live network call or the filesystem must sit behind one 
 - Inline (`//`) comments explain non-obvious **why**. Never write a comment that merely restates what the code plainly does.
 - Optimize for a reviewer reading the file cold: clear names, small functions, obvious control flow. If a reader would have to ask "why is this here?", the comment is missing; if they'd have to ask "what does this even do?", the code is too clever.
 
+## Knowledge graph (graphify)
+
+This project maintains a knowledge graph in `graphify-out/` for codebase exploration. The graph captures structural relationships (imports, calls, implementations) and is updated automatically.
+
+### Graph-first exploration
+
+When exploring the codebase:
+1. **Check the graph first** — query `graphify-out/graph.json` or open `graphify-out/graph.html` to understand structure before reading files.
+2. **Use `/graphify query "<question>"`** to traverse the graph for specific questions (e.g., "what calls ThresholdSignalEngine?", "how does Clock connect to SignalEngine?").
+3. **Use `/graphify path "A" "B"`** to find the shortest path between two concepts.
+4. **Use `/graphify explain "<node>"`** to get a plain-language explanation of a node and its connections.
+5. **Only use grep/glob/read** when the graph lacks the information or you need exact source locations.
+
+### Auto-update after changes
+
+After making code changes, run `/graphify --update` to incrementally update the graph. This keeps the graph in sync without a full rebuild.
+
+The graph is stored in `graphify-out/graph.json` and persists across sessions. Use it as your primary map of the codebase.
+
 ## When unsure
 
 Ask before guessing. If a request is ambiguous, conflicts with the active phase's scope in `docs/CURRENT_PHASE.md`, or seems to require spending money or holding keys before the phase that introduces them, **stop and ask** rather than inventing an interpretation. Restate your understanding of a task before starting a non-trivial one.

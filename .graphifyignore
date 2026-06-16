@@ -1,0 +1,11 @@
+docs/
+target/
+/secrets/
+.claude/
+.agent/
+*.lock
+*.toml
+opencode.json
+temp.txt
+temp/
+CLAUDE.md
