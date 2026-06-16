@@ -8,6 +8,7 @@
 //! impl, or an accessor that exposes the inner `DateTime<Utc>` for round-tripping
 //! through a non-UTC type — any of those would reopen the hole this type closes.
 
+use std::ops::Sub;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -37,6 +38,22 @@ impl Timestamp {
     /// A [`Timestamp`] wrapping the same instant as `dt`.
     pub fn from_utc(dt: DateTime<Utc>) -> Self {
         Timestamp(dt)
+    }
+}
+
+impl Sub for Timestamp {
+    type Output = TimeDelta;
+
+    /// Elapsed time from `rhs` to `self`. Negative if `rhs` is later than `self`.
+    ///
+    /// # Returns
+    /// A [`TimeDelta`] — the gap between two instants, not a duration to
+    /// schedule by. [`FakeClock::advance`] takes [`std::time::Duration`]
+    /// (unsigned, for moving a clock forward); this is the read-only
+    /// counterpart for measuring an already-elapsed gap, which may be zero
+    /// but is never advanced through.
+    fn sub(self, rhs: Timestamp) -> TimeDelta {
+        self.0 - rhs.0
     }
 }
 
@@ -161,5 +178,19 @@ mod tests {
         let earlier = ts(2024, 1, 1, 0, 0, 0);
         let later = ts(2024, 1, 1, 0, 1, 0);
         assert!(earlier < later);
+    }
+
+    #[test]
+    fn timestamp_sub_yields_elapsed_timedelta() {
+        let earlier = ts(2024, 1, 1, 0, 0, 0);
+        let later = ts(2024, 1, 1, 0, 1, 0);
+        assert_eq!(later - earlier, chrono::TimeDelta::seconds(60));
+    }
+
+    #[test]
+    fn timestamp_sub_is_negative_when_rhs_is_later() {
+        let earlier = ts(2024, 1, 1, 0, 0, 0);
+        let later = ts(2024, 1, 1, 0, 1, 0);
+        assert_eq!(earlier - later, chrono::TimeDelta::seconds(-60));
     }
 }

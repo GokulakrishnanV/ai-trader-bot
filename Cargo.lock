@@ -1426,6 +1426,12 @@ dependencies = [
 [[package]]
 name = "signal"
 version = "0.1.0"
+dependencies = [
+ "bot_core",
+ "chrono",
+ "rust_decimal",
+ "rust_decimal_macros",
+]
 
 [[package]]
 name = "simdutf8"
