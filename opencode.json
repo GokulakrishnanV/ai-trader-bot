@@ -1,30 +1,261 @@
 {
 	"$schema": "https://opencode.ai/config.json",
+	// ─── Instruction context ────────────────────────────────────────────────────
+	// Load only what's relevant; avoid bulk-loading docs that bloat every turn.
 	"instructions": [
 		"CLAUDE.md",
 		"docs/CURRENT_PHASE.md",
 		"docs/phase1-observer-blueprint.md"
 	],
+	// ─── Shell ──────────────────────────────────────────────────────────────────
+	"shell": "bash",
+	// ─── Logging ────────────────────────────────────────────────────────────────
+	// WARN keeps the token stream clean; flip to INFO only while debugging infra.
+	"logLevel": "WARN",
+	// ─── Only route traffic to Bedrock ──────────────────────────────────────────
+	"enabled_providers": [
+		"amazon-bedrock"
+	],
+	// ─── Default entry point ────────────────────────────────────────────────────
 	"default_agent": "plan",
+	// ─── Snapshot (undo/revert support) ─────────────────────────────────────────
+	"snapshot": true,
+	// ─── Auto-update: notify only, don't interrupt work ─────────────────────────
+	"autoupdate": "notify",
+	// ─── Sharing: manual only — never auto-expose sessions ──────────────────────
+	"share": "manual",
+	// ─── Tool output truncation ──────────────────────────────────────────────────
+	// Prevents massive bash/grep outputs from flooding the context window.
+	// Full output is saved to disk; model only sees a preview.
+	"tool_output": {
+		"max_lines": 120,
+		"max_bytes": 12288
+	},
+	// ─── Compaction — CRITICAL for Bedrock cost control ─────────────────────────
+	// auto:true triggers compaction before context overflows (avoids hard cutoffs).
+	// prune:true aggressively drops old tool output from early turns.
+	// tail_turns:3 keeps the last 3 user turns verbatim so you never lose recent intent.
+	// reserved:4096 leaves headroom so compaction itself doesn't overflow.
+	"compaction": {
+		"auto": true,
+		"prune": true,
+		"tail_turns": 3,
+		"preserve_recent_tokens": 8192,
+		"reserved": 4096
+	},
+	// ─── Image attachments ───────────────────────────────────────────────────────
+	// Resize before sending — large base64 blobs are a silent token sink.
+	"attachment": {
+		"image": {
+			"auto_resize": true,
+			"max_width": 1200,
+			"max_height": 1200,
+			"max_base64_bytes": 2097152
+		}
+	},
+	// ─── File watcher exclusions ─────────────────────────────────────────────────
+	// Prevents noise from generated/vendored files triggering context reloads.
+	"watcher": {
+		"ignore": [
+			"**/.git/**",
+			"**/node_modules/**",
+			"**/__pycache__/**",
+			"**/.venv/**",
+			"**/dist/**",
+			"**/build/**",
+			"**/*.pyc",
+			"**/.DS_Store"
+		]
+	},
+	// ─── Global permission baseline ──────────────────────────────────────────────
+	// Agents override these per their role. Default: ask on destructive ops.
+	"permission": {
+		"bash": "ask",
+		"edit": "ask",
+		"external_directory": "deny",
+		"webfetch": "allow",
+		"websearch": "allow",
+		"read": "allow",
+		"glob": "allow",
+		"grep": "allow",
+		"list": "allow",
+		"todowrite": "allow",
+		"question": "allow",
+		"doom_loop": "ask"
+	},
+	// ─── LSP ─────────────────────────────────────────────────────────────────────
+	// Enable built-in LSP for richer code intelligence (Python, Dart, JS/TS).
+	"lsp": true,
+	// ─── Formatters ──────────────────────────────────────────────────────────────
+	"formatter": true,
+	// ─── Agents ──────────────────────────────────────────────────────────────────
 	"agent": {
+		// ── plan: think before you act ────────────────────────────────────────────
+		// Lightweight model for exploration and planning. No writes, no bash.
+		// Use this as the daily driver for reviewing, scoping, and spec work.
 		"plan": {
 			"model": "amazon-bedrock/zai.glm-5",
-			"temperature": 0.1
+			"mode": "primary",
+			"temperature": 0.1,
+			"color": "info",
+			"steps": 20,
+			"description": "Analyse code and plan changes without modifying files. Switch here first.",
+			"permission": {
+				"read": "allow",
+				"glob": "allow",
+				"grep": "allow",
+				"list": "allow",
+				"edit": "deny",
+				"bash": "deny",
+				"external_directory": "deny",
+				"webfetch": "allow",
+				"websearch": "allow",
+				"todowrite": "allow",
+				"task": {
+					"*": "deny",
+					"explore": "allow",
+					"scout": "allow",
+					"debug": "ask"
+				}
+			}
 		},
+		// ── build: implement and ship ─────────────────────────────────────────────
+		// Full-power coder. Asks before bash by default; git pushes always require
+		// explicit approval. Steps capped at 40 to avoid runaway loops.
 		"build": {
 			"model": "amazon-bedrock/qwen.qwen3-coder-480b-a35b-v1:0",
+			"mode": "primary",
+			"temperature": 0.1,
+			"color": "success",
+			"steps": 40,
+			"description": "Full-access agent for implementation, refactors, and feature work.",
+			"permission": {
+				"read": "allow",
+				"glob": "allow",
+				"grep": "allow",
+				"list": "allow",
+				"edit": "allow",
+				"bash": {
+					"*": "ask",
+					"git status": "allow",
+					"git diff *": "allow",
+					"git log *": "allow",
+					"git add *": "allow",
+					"git commit *": "ask",
+					"git push *": "ask",
+					"python *": "ask",
+					"pytest *": "allow",
+					"docker ps": "allow",
+					"docker logs *": "allow"
+				},
+				"external_directory": "deny",
+				"webfetch": "allow",
+				"websearch": "allow",
+				"todowrite": "allow",
+				"doom_loop": "ask",
+				"task": {
+					"*": "allow"
+				}
+			}
+		},
+		// ── debug: isolated root-cause analysis ───────────────────────────────────
+		// Read-only + bash. Diagnoses; never writes a fix — it proposes one.
+		// Invoked manually (@debug) or by build when a test is stuck.
+		"debug": {
+			"model": "amazon-bedrock/zai.glm-5",
+			"mode": "subagent",
+			"temperature": 0.2,
+			"color": "warning",
+			"steps": 15,
+			"description": "Invoke only when a unit is stuck — diagnoses root cause and proposes a fix path. Does not write fixes.",
+			"hidden": false,
+			"permission": {
+				"read": "allow",
+				"glob": "allow",
+				"grep": "allow",
+				"list": "allow",
+				"edit": "deny",
+				"bash": "allow",
+				"external_directory": "deny",
+				"webfetch": "allow",
+				"websearch": "allow",
+				"todowrite": "deny",
+				"task": "deny"
+			}
+		},
+		// ── explore: fast read-only codebase search ───────────────────────────────
+		// Lightweight. Cannot change files. Use for "where is X" and "what does Y do".
+		"explore": {
+			"model": "amazon-bedrock/zai.glm-5",
+			"mode": "subagent",
+			"temperature": 0.1,
+			"color": "secondary",
+			"steps": 10,
+			"description": "Read-only agent for fast codebase exploration — finding files, patterns, and answering structural questions.",
+			"hidden": false,
+			"permission": {
+				"read": "allow",
+				"glob": "allow",
+				"grep": "allow",
+				"list": "allow",
+				"edit": "deny",
+				"bash": "deny",
+				"webfetch": "deny",
+				"websearch": "deny",
+				"task": "deny"
+			}
+		},
+		// ── scout: external docs and dependency research ──────────────────────────
+		// Clones dependency repos into managed cache; cross-references without
+		// touching your workspace. Useful for FastAPI, Supabase, Flutter deep-dives.
+		"scout": {
+			"model": "amazon-bedrock/zai.glm-5",
+			"mode": "subagent",
+			"temperature": 0.1,
+			"color": "secondary",
+			"steps": 12,
+			"description": "Read-only agent for external docs, PyPI packages, and upstream library source. Use for dependency research.",
+			"hidden": false,
+			"permission": {
+				"read": "allow",
+				"glob": "allow",
+				"grep": "allow",
+				"list": "allow",
+				"edit": "deny",
+				"bash": "deny",
+				"webfetch": "allow",
+				"websearch": "allow",
+				"external_directory": "deny",
+				"task": "deny"
+			}
+		},
+		// ── compaction: system agent — do not remove ──────────────────────────────
+		// Runs automatically when context nears its limit. Uses a cheap model to
+		// summarise. This is your primary defence against context bloat bills.
+		"compaction": {
+			"model": "amazon-bedrock/zai.glm-5",
+			"temperature": 0.1,
+			"prompt": "You are a precise context compactor. Summarise the conversation into a dense, structured briefing that preserves: (1) all decisions made, (2) all file paths touched and why, (3) current task state and what remains, (4) any blocking issues. Discard pleasantries, repeated context, and superseded plans. Output in plain prose with short numbered lists. Be ruthlessly concise — every token counts."
+		},
+		// ── title: system agent — session title generation ────────────────────────
+		"title": {
+			"model": "amazon-bedrock/zai.glm-5",
 			"temperature": 0.1
 		},
-		"debug": {
-			"mode": "subagent",
+		// ── summary: system agent — session summary ───────────────────────────────
+		"summary": {
 			"model": "amazon-bedrock/zai.glm-5",
-			"temperature": 0.2,
-			"description": "Invoke only when a unit is stuck — a failing test that isn't obviously fixable. Diagnoses root cause; proposes a fix path.",
-			"tools": {
-				"write": false,
-				"edit": false,
-				"bash": true
-			}
+			"temperature": 0.1
 		}
+	},
+	// ─── Experimental flags ───────────────────────────────────────────────────────
+	"experimental": {
+		"batch_tool": true,
+		"continue_loop_on_deny": false,
+		"openTelemetry": false,
+		"primary_tools": [
+			"todowrite"
+		],
+		"disable_paste_summary": false
 	}
 }
