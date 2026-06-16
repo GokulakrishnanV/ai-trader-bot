@@ -1,0 +1,30 @@
+{
+	"$schema": "https://opencode.ai/config.json",
+	"instructions": [
+		"CLAUDE.md",
+		"docs/CURRENT_PHASE.md",
+		"docs/phase1-observer-blueprint.md"
+	],
+	"default_agent": "plan",
+	"agent": {
+		"plan": {
+			"model": "amazon-bedrock/zai.glm-5",
+			"temperature": 0.1
+		},
+		"build": {
+			"model": "amazon-bedrock/qwen.qwen3-coder-480b-a35b-v1:0",
+			"temperature": 0.1
+		},
+		"debug": {
+			"mode": "subagent",
+			"model": "amazon-bedrock/zai.glm-5",
+			"temperature": 0.2,
+			"description": "Invoke only when a unit is stuck — a failing test that isn't obviously fixable. Diagnoses root cause; proposes a fix path.",
+			"tools": {
+				"write": false,
+				"edit": false,
+				"bash": true
+			}
+		}
+	}
+}
