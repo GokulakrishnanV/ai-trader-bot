@@ -1,7 +1,7 @@
 /target
 *.age
 *.key
-secrets/
+/secrets/
 .env
 .env.*
 temp.txt
