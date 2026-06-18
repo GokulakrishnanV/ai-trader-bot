@@ -2,3 +2,13 @@
 name = "notify"
 version = "0.1.0"
 edition = "2024"
+
+[dependencies]
+async-trait = "0.1"
+bot_core    = { path = "../core" }
+signal      = { path = "../signal" }
+chrono      = { version = "0.4", default-features = false, features = ["std"] }
+thiserror   = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
