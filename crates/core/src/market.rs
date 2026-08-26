@@ -69,8 +69,17 @@ pub struct PricePoint {
 /// A time-bound window of market observations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarketWindow {
+    /// The trading pair this window is for.
+    pub pair: Pair,
     /// The most recent price observation.
     pub current: PricePoint,
     /// Historical price observations within the time window, ordered chronologically.
     pub history: Vec<PricePoint>,
+}
+
+/// A recommendation for a trade execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TradeRecommendation {
+    Buy,
+    Sell,
 }

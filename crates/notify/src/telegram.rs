@@ -80,7 +80,10 @@ impl<C: HttpClient> Notifier for TelegramNotifier<C> {
         let text = match &msg.kind {
             NotificationKind::Signal(signal) => {
                 format!(
-                    "🚨 *Signal Fired!*\nMagnitude: `{}%`\nElapsed: `{}s`",
+                    "🚨 *Signal Fired!*\nPair: `{}`\nRecommendation: `{:?}`\nPrice: `{}`\nMagnitude: `{}%`\nElapsed: `{}s`",
+                    signal.pair.0,
+                    signal.recommendation,
+                    signal.price,
                     signal.magnitude_pct,
                     signal.elapsed.num_seconds()
                 )
@@ -124,6 +127,7 @@ mod tests {
     use chrono::TimeDelta;
     use rust_decimal::Decimal;
     use signal::engine::Signal;
+    use bot_core::market::{Pair, TradeRecommendation};
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
@@ -159,8 +163,11 @@ mod tests {
         );
 
         let signal = Signal {
+            pair: Pair::new("WETH/USDC"),
+            price: Decimal::new(2000, 0),
             magnitude_pct: Decimal::new(50000, 4), // 5.0000
             elapsed: TimeDelta::try_seconds(60).unwrap(),
+            recommendation: TradeRecommendation::Sell,
         };
 
         let msg = Notification {
@@ -181,5 +188,7 @@ mod tests {
         let text = payload["text"].as_str().unwrap();
         assert!(text.contains("5.0000%"));
         assert!(text.contains("60s"));
+        assert!(text.contains("WETH/USDC"));
+        assert!(text.contains("Sell"));
     }
 }

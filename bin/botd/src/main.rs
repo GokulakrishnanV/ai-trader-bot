@@ -19,7 +19,8 @@ use observer::observer::Observer;
 use rust_decimal::Decimal;
 use secrets::age_store::AgeFileSecretStore;
 use secrets::store::{SecretKey, SecretStore};
-use signal::engine::TwapSignalEngine;
+use signal::engine::QuantSignalEngine;
+use archiver::archiver::DataArchiver;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "The main daemon for the trading bot")]
@@ -36,9 +37,21 @@ struct Args {
     #[arg(long, env = "BOT_CHAT_ID")]
     chat_id: String,
 
-    /// The signal threshold percentage (e.g., 5.0)
-    #[arg(long, env = "BOT_THRESHOLD_PCT", default_value = "5.0")]
-    threshold_pct: String,
+    /// RSI Period
+    #[arg(long, env = "BOT_RSI_PERIOD", default_value = "14")]
+    rsi_period: usize,
+
+    /// MACD Fast Period
+    #[arg(long, env = "BOT_MACD_FAST", default_value = "12")]
+    macd_fast: usize,
+
+    /// MACD Slow Period
+    #[arg(long, env = "BOT_MACD_SLOW", default_value = "26")]
+    macd_slow: usize,
+
+    /// MACD Signal Period
+    #[arg(long, env = "BOT_MACD_SIGNAL", default_value = "9")]
+    macd_signal: usize,
 
     /// The EVM pool contract address to watch
     #[arg(long, env = "BOT_POOL_ADDRESS")]
@@ -46,6 +59,30 @@ struct Args {
     /// The SQLite database URL
     #[arg(long, env = "BOT_DB_URL", default_value = "sqlite://bot_trader.db")]
     db_url: String,
+
+    /// Archiver check interval in seconds (default 24h = 86400)
+    #[arg(long, env = "BOT_ARCHIVE_INTERVAL_SECS", default_value = "86400")]
+    archive_interval_secs: u64,
+
+    /// Archiver cutoff in days (default 5 days)
+    #[arg(long, env = "BOT_ARCHIVE_CUTOFF_DAYS", default_value = "5")]
+    archive_cutoff_days: i64,
+
+    /// Archiver retention in days (default 30 days)
+    #[arg(long, env = "BOT_ARCHIVE_RETENTION_DAYS", default_value = "30")]
+    archive_retention_days: i64,
+
+    /// Archive directory path
+    #[arg(long, env = "BOT_ARCHIVE_DIR", default_value = "archives")]
+    archive_dir: String,
+
+    /// Stop loss percentage
+    #[arg(long, env = "BOT_STOP_LOSS_PCT", default_value = "2.0")]
+    stop_loss_pct: String,
+
+    /// Max drawdown percentage
+    #[arg(long, env = "BOT_MAX_DRAWDOWN_PCT", default_value = "10.0")]
+    max_drawdown_pct: String,
 }
 
 #[derive(Clone)]
@@ -106,17 +143,33 @@ async fn main() -> Result<()> {
     let pool_address = Address::from_str(&args.pool_address)
         .context("Invalid pool address format")?;
     
-    let threshold = Decimal::from_str(&args.threshold_pct)
-        .context("Invalid threshold percentage")?;
-    let max_window = chrono::TimeDelta::try_minutes(5).unwrap();
-    let engine = TwapSignalEngine::new(
-        threshold, 
-        max_window
+    let max_window = chrono::TimeDelta::try_minutes(60).unwrap();
+    let engine = QuantSignalEngine::new(
+        args.rsi_period, 
+        args.macd_fast,
+        args.macd_slow,
+        args.macd_signal,
     );
+
+    let executor_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect(&args.db_url)
+        .await
+        .context("Failed to connect to executor DB")?;
+    
+    let stop_loss_pct = Decimal::from_str(&args.stop_loss_pct)
+        .context("Invalid stop_loss_pct")?;
+    let max_drawdown_pct = Decimal::from_str(&args.max_drawdown_pct)
+        .context("Invalid max_drawdown_pct")?;
+        
+    let paper_trader = executor::paper::PaperTrader::new(executor_pool, stop_loss_pct, max_drawdown_pct)
+        .await
+        .context("Failed to initialize PaperTrader")?;
 
     let mut observer = Observer::new_with_db(
         engine,
         router,
+        paper_trader,
         max_window,
         &args.db_url,
     ).await.context("Failed to initialize Observer DB")?;
@@ -124,6 +177,35 @@ async fn main() -> Result<()> {
     tracing::info!("Initialization complete. Starting observer loop...");
     let pairs = vec![pair.clone()];
     
+    // Spawn archiver task
+    let archiver_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&args.db_url)
+        .await
+        .context("Failed to connect to archiver DB")?;
+    let archiver = DataArchiver::new(archiver_pool, &args.archive_dir);
+    let interval = args.archive_interval_secs;
+    let cutoff = args.archive_cutoff_days;
+    let retention = args.archive_retention_days;
+    
+    tokio::spawn(async move {
+        tracing::info!("Archiver task started. Interval: {}s, Cutoff: {} days, Retention: {} days", interval, cutoff, retention);
+        loop {
+            // Calculate cutoff timestamp (current time - cutoff days)
+            let cutoff_ts = chrono::Utc::now().timestamp() - (cutoff * 86400);
+            
+            if let Err(e) = archiver.archive_historical_data(cutoff_ts).await {
+                tracing::error!("Archiver failed to archive historical data: {}", e);
+            }
+            
+            if let Err(e) = archiver.prune_old_archives(retention) {
+                tracing::error!("Archiver failed to prune old archives: {}", e);
+            }
+            
+            tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
+        }
+    });
+
     loop {
         tracing::info!("Connecting to WSS RPC...");
         let ws = alloy::transports::ws::WsConnect::new(&args.rpc_url);

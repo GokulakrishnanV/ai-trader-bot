@@ -10,7 +10,7 @@ use notify::notifier::{Notifier, Severity};
 use notify::router::{NotificationRouter, Route};
 use observer::observer::Observer;
 use rust_decimal::Decimal;
-use signal::engine::TwapSignalEngine;
+use signal::engine::QuantSignalEngine;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -50,13 +50,22 @@ async fn main() -> Result<()> {
     };
     let router = NotificationRouter::new(vec![route], max_window, clock);
 
-    // Setup Engine (e.g. 0.05% threshold, 5min window)
-    let threshold = Decimal::from_str("0.0005").unwrap(); // 0.05%
-    let max_window = chrono::TimeDelta::try_minutes(5).unwrap();
-    let engine = TwapSignalEngine::new(threshold, max_window);
+    // Setup Engine (RSI(14), MACD(12, 26, 9))
+    let max_window = chrono::TimeDelta::try_minutes(60).unwrap();
+    let engine = QuantSignalEngine::new(14, 12, 26, 9);
+
+    // Setup Executor (PaperTrader) using an in-memory DB
+    let executor_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+        
+    let stop_loss_pct = Decimal::from_str("2.0").unwrap();
+    let max_drawdown_pct = Decimal::from_str("10.0").unwrap();
+    let paper_trader = executor::paper::PaperTrader::new(executor_pool, stop_loss_pct, max_drawdown_pct).await?;
 
     // Setup Observer
-    let mut observer = Observer::new_with_db(engine, router, max_window, "sqlite::memory:").await?;
+    let mut observer = Observer::new_with_db(engine, router, paper_trader, max_window, "sqlite::memory:").await?;
 
     // Setup CSV Data Source
     let pair = Pair::new("WETH/USDC");

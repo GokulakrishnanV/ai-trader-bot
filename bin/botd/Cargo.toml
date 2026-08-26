@@ -15,6 +15,9 @@ secrets     = { path = "../../crates/secrets" }
 notify      = { path = "../../crates/notify" }
 datasource  = { path = "../../crates/datasource" }
 observer    = { path = "../../crates/observer" }
+executor    = { path = "../../crates/executor" }
+archiver    = { path = "../../crates/archiver" }
+sqlx        = { version = "0.7", features = ["sqlite", "runtime-tokio", "rust_decimal"] }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 clap = { version = "4", features = ["derive", "env"] }

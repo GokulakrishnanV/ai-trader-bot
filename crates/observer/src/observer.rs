@@ -7,6 +7,7 @@ use futures::StreamExt;
 use notify::notifier::{Notification, NotificationKind, Severity};
 use notify::router::NotificationRouter;
 use signal::engine::SignalEngine;
+use executor::paper::Executor;
 use thiserror::Error;
 use std::collections::VecDeque;
 use rust_decimal::Decimal;
@@ -21,22 +22,25 @@ pub enum ObserverError {
     Database(#[from] sqlx::Error),
 }
 
-pub struct Observer<E, C: Clock> {
+pub struct Observer<E, C: Clock, X: Executor> {
     engine: E,
     router: NotificationRouter<C>,
+    executor: X,
     buffer: VecDeque<PricePoint>,
     max_window: chrono::TimeDelta,
     pool: SqlitePool,
 }
 
-impl<E, C> Observer<E, C>
+impl<E, C, X> Observer<E, C, X>
 where
     E: SignalEngine,
     C: Clock,
+    X: Executor,
 {
     pub async fn new_with_db(
         engine: E,
         router: NotificationRouter<C>,
+        executor: X,
         max_window: chrono::TimeDelta,
         db_url: &str,
     ) -> Result<Self, ObserverError> {
@@ -92,6 +96,7 @@ where
         Ok(Self {
             engine,
             router,
+            executor,
             buffer,
             max_window,
             pool,
@@ -135,16 +140,25 @@ where
         });
 
         let window = MarketWindow {
+            pair: tick.pair.clone(),
             current,
             history: self.buffer.iter().copied().collect(),
         };
 
+        if let Err(e) = self.executor.update_tick(&tick).await {
+            tracing::error!("Executor update_tick failed: {:?}", e);
+        }
+
         if let Some(signal) = self.engine.evaluate(&window) {
             let notification = Notification {
                 severity: Severity::Info,
-                kind: NotificationKind::Signal(signal),
+                kind: NotificationKind::Signal(signal.clone()),
             };
             let _ = self.router.route(&notification).await;
+            
+            if let Err(e) = self.executor.execute(&signal).await {
+                tracing::error!("Executor failed to execute signal: {:?}", e);
+            }
         }
     }
 

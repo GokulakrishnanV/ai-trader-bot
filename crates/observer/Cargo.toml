@@ -8,6 +8,7 @@ bot_core   = { path = "../core" }
 datasource = { path = "../datasource" }
 notify     = { path = "../notify" }
 signal     = { path = "../signal" }
+executor   = { path = "../executor" }
 thiserror  = "2"
 rust_decimal = "1.42.1"
 tracing    = "0.1"

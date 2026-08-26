@@ -11,9 +11,11 @@ anyhow     = "1.0"
 rust_decimal = "1.42.1"
 chrono     = "0.4"
 
-bot_core   = { path = "../../crates/core" }
-observer   = { path = "../../crates/observer" }
-signal     = { path = "../../crates/signal" }
-notify     = { path = "../../crates/notify" }
-datasource = { path = "../../crates/datasource" }
+bot_core    = { path = "../../crates/core" }
+datasource  = { path = "../../crates/datasource" }
+notify      = { path = "../../crates/notify" }
+observer    = { path = "../../crates/observer" }
+signal      = { path = "../../crates/signal" }
+executor    = { path = "../../crates/executor" }
+sqlx        = { version = "0.7", features = ["sqlite", "runtime-tokio", "rust_decimal"] }
 futures    = "0.3"

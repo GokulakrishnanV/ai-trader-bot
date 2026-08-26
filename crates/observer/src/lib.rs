@@ -11,18 +11,26 @@ mod tests {
     use tokio;
 
     use bot_core::clock::{FakeClock, Timestamp};
-    use bot_core::market::{Pair, Tick};
+    use bot_core::market::{Pair, Tick, PricePoint};
     use datasource::MockMarketDataSource;
     use notify::notifier::{Channel, NotificationKind, Severity};
     use notify::router::{NotificationRouter, Route};
     use notify::spy::SpyNotifier;
-    use signal::engine::{PricePoint, ThresholdSignalEngine};
+    use signal::engine::{TwapSignalEngine, Signal};
+    use executor::paper::{Executor, ExecutionError};
 
     use chrono::TimeDelta;
 
     use crate::observer::{Observer, ObserverError};
 
     // ── helpers ───────────────────────────────────────────────────────────────
+
+    struct MockExecutor;
+    impl Executor for MockExecutor {
+        async fn execute(&self, _signal: &Signal) -> Result<(), ExecutionError> {
+            Ok(())
+        }
+    }
 
     fn ts(sec: u32) -> Timestamp {
         let min = sec / 60;
@@ -38,14 +46,12 @@ mod tests {
         }
     }
 
-
-
     /// Builds an observer with a 5% threshold engine, a 60 s dedup window, and
     /// a SpyNotifier-backed router. Returns the observer and the spy so tests
     /// can inspect recorded calls.
-    fn make_observer(
+    async fn make_observer(
         threshold_pct: &str,
-    ) -> (Observer<ThresholdSignalEngine, FakeClock>, SpyNotifier) {
+    ) -> (Observer<TwapSignalEngine, FakeClock, MockExecutor>, SpyNotifier) {
         let spy = SpyNotifier::new(Channel::Telegram);
         let clock = FakeClock::new(ts(0));
         let router = NotificationRouter::new(
@@ -56,11 +62,12 @@ mod tests {
             TimeDelta::seconds(60),
             clock,
         );
-        let engine = ThresholdSignalEngine::new(
+        let engine = TwapSignalEngine::new(
             threshold_pct.parse().unwrap(),
             TimeDelta::seconds(300),
         );
-        (Observer::new(engine, router), spy)
+        let obs = Observer::new_with_db(engine, router, MockExecutor, TimeDelta::seconds(300), "sqlite::memory:").await.unwrap();
+        (obs, spy)
     }
 
     // ── OB-1: cold start ─────────────────────────────────────────────────────
@@ -70,7 +77,7 @@ mod tests {
     /// After processing, last_tick is set so the next tick has a reference.
     #[tokio::test]
     async fn cold_start_first_tick_sends_no_notification() {
-        let (mut obs, spy) = make_observer("5");
+        let (mut obs, spy) = make_observer("5").await;
         obs.process_tick(tick("100", 0)).await;
         assert!(spy.calls().is_empty());
     }
@@ -80,7 +87,7 @@ mod tests {
     /// A move within the threshold does not fire; spy receives zero calls.
     #[tokio::test]
     async fn no_notification_when_signal_does_not_fire() {
-        let (mut obs, spy) = make_observer("5");
+        let (mut obs, spy) = make_observer("5").await;
         obs.process_tick(tick("100", 0)).await;
         obs.process_tick(tick("101", 1)).await; // 1% move — below 5% threshold
         assert!(spy.calls().is_empty());
@@ -93,7 +100,7 @@ mod tests {
     /// all fired signals. The spy records exactly one call.
     #[tokio::test]
     async fn notification_sent_when_signal_fires_with_info_severity() {
-        let (mut obs, spy) = make_observer("5");
+        let (mut obs, spy) = make_observer("5").await;
         obs.process_tick(tick("100", 0)).await;
         obs.process_tick(tick("106", 60)).await; // 6% move, 60 s elapsed
         let calls = spy.calls();
@@ -122,7 +129,7 @@ mod tests {
     /// from the ticks, not reconstructed.
     #[tokio::test]
     async fn snapshot_uses_tick_event_time_not_clock_now() {
-        let (mut obs, spy) = make_observer("4.9");
+        let (mut obs, spy) = make_observer("4.9").await;
         obs.process_tick(tick("100", 0)).await;
         // 5% move, ts-elapsed = 60 s, max_window = 300 s → fires
         obs.process_tick(tick("105", 60)).await;
@@ -138,7 +145,7 @@ mod tests {
     /// (also below). Use T3(109) instead: +5.83% from T2, fires; proves T2 is ref.
     #[tokio::test]
     async fn rolling_reference_advances_to_most_recent_tick() {
-        let (mut obs, spy) = make_observer("5");
+        let (mut obs, spy) = make_observer("5").await;
         obs.process_tick(tick("100", 0)).await;
         obs.process_tick(tick("103", 60)).await; // no signal (3% < 5%)
         obs.process_tick(tick("109", 120)).await; // 5.83% from T2(103) → fires
@@ -152,7 +159,7 @@ mod tests {
     /// not overwrite last_tick.
     #[tokio::test]
     async fn stream_error_does_not_advance_rolling_reference() {
-        let (mut obs, spy) = make_observer("5");
+        let (mut obs, spy) = make_observer("5").await;
 
         // Pre-load last_tick with T1 at price 100
         obs.process_tick(tick("100", 0)).await;
@@ -177,7 +184,7 @@ mod tests {
     /// never called and the spy records zero calls.
     #[tokio::test]
     async fn subscribe_failure_surfaces_as_observer_error() {
-        let (mut obs, spy) = make_observer("5");
+        let (mut obs, spy) = make_observer("5").await;
         let mock = MockMarketDataSource::new_failing("auth failed".to_string());
         let result = obs
             .run_stream(&mock, &[Pair::new("ETH/USDC")])
