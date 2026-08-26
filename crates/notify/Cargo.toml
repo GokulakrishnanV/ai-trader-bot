@@ -7,7 +7,7 @@ edition = "2024"
 async-trait = "0.1"
 bot_core    = { path = "../core" }
 signal      = { path = "../signal" }
-chrono      = { version = "0.4", default-features = false, features = ["std"] }
+chrono      = { version = "0.4", default-features = false, features = ["std", "clock"] }
 thiserror   = "2"
 reqwest     = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde       = { version = "1.0", features = ["derive"] }

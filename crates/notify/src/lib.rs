@@ -5,3 +5,6 @@ pub mod notifier;
 pub mod router;
 pub mod spy;
 pub mod telegram;
+pub mod file_logger;
+
+pub use file_logger::FileLoggerNotifier;

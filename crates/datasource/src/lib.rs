@@ -4,6 +4,8 @@
 pub mod mock;
 pub mod source;
 pub mod evm;
+pub mod csv;
 
 pub use mock::MockMarketDataSource;
 pub use source::{DataError, MarketDataSource, TickStream};
+pub use csv::CsvMarketDataSource;

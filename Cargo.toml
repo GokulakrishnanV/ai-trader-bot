@@ -8,6 +8,6 @@ members = [
     "crates/signal",
     "crates/notify",
     "crates/observer",
-    "bin/botd",
+    "bin/botd", "bin/backtester",
 ]
 resolver = "2"

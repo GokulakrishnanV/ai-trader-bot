@@ -4,12 +4,12 @@ This file defines the **active phase** and its binding constraints. It is the on
 
 ## Active phase
 
-**Phase 2 — Signal refinement.**
-Detailed design: `docs/phase2-signal-refinement-blueprint.md`.
+**Phase 3 — Backtesting.**
+Detailed design: `docs/phase3-backtesting-blueprint.md`.
 
 ## Goal
 
-Transition the basic tick-by-tick observer into a robust, time-aware Signal Engine. Implement a Time-Weighted Average Price (TWAP) deviation signal and add disk-based persistence for the rolling memory buffer so that the daemon can be restarted without losing its historical context.
+Build a local backtesting harness that feeds historical market data through the exact same signal pipeline used by the live daemon, allowing for fast, risk-free threshold tuning.
 
 ## In scope
 
