@@ -56,7 +56,7 @@ async fn main() -> Result<()> {
     let engine = TwapSignalEngine::new(threshold, max_window);
 
     // Setup Observer
-    let mut observer = Observer::new(engine, router, max_window);
+    let mut observer = Observer::new_with_db(engine, router, max_window, "sqlite::memory:").await?;
 
     // Setup CSV Data Source
     let pair = Pair::new("WETH/USDC");

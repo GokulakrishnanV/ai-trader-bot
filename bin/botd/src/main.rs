@@ -43,6 +43,9 @@ struct Args {
     /// The EVM pool contract address to watch
     #[arg(long, env = "BOT_POOL_ADDRESS")]
     pool_address: String,
+    /// The SQLite database URL
+    #[arg(long, env = "BOT_DB_URL", default_value = "sqlite://bot_trader.db")]
+    db_url: String,
 }
 
 #[derive(Clone)]
@@ -111,11 +114,12 @@ async fn main() -> Result<()> {
         max_window
     );
 
-    let mut observer = Observer::new(
+    let mut observer = Observer::new_with_db(
         engine,
         router,
         max_window,
-    );
+        &args.db_url,
+    ).await.context("Failed to initialize Observer DB")?;
 
     tracing::info!("Initialization complete. Starting observer loop...");
     let pairs = vec![pair.clone()];

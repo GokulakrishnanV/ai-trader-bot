@@ -10,18 +10,15 @@ use signal::engine::SignalEngine;
 use thiserror::Error;
 use std::collections::VecDeque;
 use rust_decimal::Decimal;
-use std::fs;
+use sqlx::{sqlite::SqlitePoolOptions, SqlitePool, Row};
+use std::str::FromStr;
 
 #[derive(Debug, Error)]
 pub enum ObserverError {
     #[error("Failed to subscribe: {0}")]
     Subscribe(String),
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct PersistedTick {
-    price: Decimal,
-    ts_secs: i64,
+    #[error("Database error: {0}")]
+    Database(#[from] sqlx::Error),
 }
 
 pub struct Observer<E, C: Clock> {
@@ -29,6 +26,7 @@ pub struct Observer<E, C: Clock> {
     router: NotificationRouter<C>,
     buffer: VecDeque<PricePoint>,
     max_window: chrono::TimeDelta,
+    pool: SqlitePool,
 }
 
 impl<E, C> Observer<E, C>
@@ -36,26 +34,68 @@ where
     E: SignalEngine,
     C: Clock,
 {
-    pub fn new(engine: E, router: NotificationRouter<C>, max_window: chrono::TimeDelta) -> Self {
+    pub async fn new_with_db(
+        engine: E,
+        router: NotificationRouter<C>,
+        max_window: chrono::TimeDelta,
+        db_url: &str,
+    ) -> Result<Self, ObserverError> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect(db_url)
+            .await?;
+
+        // Initialize table
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ticks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pair TEXT NOT NULL,
+                price TEXT NOT NULL,
+                timestamp_secs INTEGER NOT NULL
+            )"
+        )
+        .execute(&pool)
+        .await?;
+        
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_ticks_timestamp ON ticks (timestamp_secs)"
+        )
+        .execute(&pool)
+        .await?;
+
+        // Load recent ticks into memory buffer
+        let now_secs = Utc::now().timestamp();
+        let cutoff_secs = now_secs - max_window.num_seconds();
+
+        let rows = sqlx::query(
+            "SELECT price, timestamp_secs FROM ticks WHERE timestamp_secs >= ? ORDER BY timestamp_secs ASC"
+        )
+        .bind(cutoff_secs)
+        .fetch_all(&pool)
+        .await?;
+
         let mut buffer = VecDeque::new();
-        if let Ok(data) = fs::read_to_string("buffer.json") {
-            if let Ok(persisted) = serde_json::from_str::<Vec<PersistedTick>>(&data) {
-                for pt in persisted {
-                    if let Some(dt) = Utc.timestamp_opt(pt.ts_secs, 0).single() {
-                        buffer.push_back(PricePoint {
-                            price: pt.price,
-                            ts: Timestamp::from_utc(dt),
-                        });
-                    }
-                }
+        for row in rows {
+            let price_str: String = row.get("price");
+            let ts_secs: i64 = row.get("timestamp_secs");
+
+            if let (Ok(price), Some(dt)) = (Decimal::from_str(&price_str), Utc.timestamp_opt(ts_secs, 0).single()) {
+                buffer.push_back(PricePoint {
+                    price,
+                    ts: Timestamp::from_utc(dt),
+                });
             }
         }
-        Self {
+
+        tracing::info!("Loaded {} recent ticks from database", buffer.len());
+
+        Ok(Self {
             engine,
             router,
             buffer,
             max_window,
-        }
+            pool,
+        })
     }
 
     pub async fn process_tick(&mut self, tick: Tick) {
@@ -67,7 +107,7 @@ where
 
         self.buffer.push_back(current);
 
-        // Prune old ticks
+        // Prune old ticks from memory
         while let Some(front) = self.buffer.front() {
             if current.ts - front.ts > self.max_window {
                 self.buffer.pop_front();
@@ -76,12 +116,23 @@ where
             }
         }
 
-        // Persist to disk occasionally (for simplicity, we do it every tick in Phase 2)
-        let persisted: Vec<PersistedTick> = self.buffer.iter().map(|p| PersistedTick {
-            price: p.price,
-            ts_secs: p.ts.timestamp(),
-        }).collect();
-        let _ = fs::write("buffer.json", serde_json::to_string(&persisted).unwrap_or_default());
+        // Persist to SQLite asynchronously (doesn't block the memory buffer)
+        let pair_str = tick.pair.0.clone();
+        let price_str = tick.price.to_string();
+        let ts_secs = tick.ts.timestamp();
+        
+        let pool = self.pool.clone();
+        tokio::spawn(async move {
+            if let Err(e) = sqlx::query("INSERT INTO ticks (pair, price, timestamp_secs) VALUES (?, ?, ?)")
+                .bind(pair_str)
+                .bind(price_str)
+                .bind(ts_secs)
+                .execute(&pool)
+                .await 
+            {
+                tracing::error!("Failed to insert tick into DB: {}", e);
+            }
+        });
 
         let window = MarketWindow {
             current,
