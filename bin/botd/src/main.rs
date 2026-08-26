@@ -19,7 +19,7 @@ use observer::observer::Observer;
 use rust_decimal::Decimal;
 use secrets::age_store::AgeFileSecretStore;
 use secrets::store::{SecretKey, SecretStore};
-use signal::engine::QuantSignalEngine;
+use signal::engine::{AiSignalEngine, QuantSignalEngine, SignalEngine};
 use archiver::archiver::DataArchiver;
 
 #[derive(Parser, Debug)]
@@ -83,6 +83,14 @@ struct Args {
     /// Max drawdown percentage
     #[arg(long, env = "BOT_MAX_DRAWDOWN_PCT", default_value = "10.0")]
     max_drawdown_pct: String,
+
+    /// Whether to use the AI model for trading
+    #[arg(long, env = "BOT_USE_AI")]
+    use_ai: bool,
+
+    /// Path to the ONNX model file
+    #[arg(long, env = "BOT_MODEL_PATH", default_value = "model.onnx")]
+    model_path: String,
 }
 
 #[derive(Clone)]
@@ -144,12 +152,24 @@ async fn main() -> Result<()> {
         .context("Invalid pool address format")?;
     
     let max_window = chrono::TimeDelta::try_minutes(60).unwrap();
-    let engine = QuantSignalEngine::new(
-        args.rsi_period, 
-        args.macd_fast,
-        args.macd_slow,
-        args.macd_signal,
-    );
+    let engine: Box<dyn SignalEngine> = if args.use_ai {
+        tracing::info!("Initializing AiSignalEngine with model at {}...", args.model_path);
+        Box::new(AiSignalEngine::new(
+            std::path::Path::new(&args.model_path),
+            args.rsi_period, 
+            args.macd_fast,
+            args.macd_slow,
+            args.macd_signal,
+        ).context("Failed to initialize AiSignalEngine")?)
+    } else {
+        tracing::info!("Initializing QuantSignalEngine...");
+        Box::new(QuantSignalEngine::new(
+            args.rsi_period, 
+            args.macd_fast,
+            args.macd_slow,
+            args.macd_signal,
+        ))
+    };
 
     let executor_pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(2)

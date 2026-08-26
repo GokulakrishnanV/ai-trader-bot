@@ -8,6 +8,8 @@ use chrono::TimeDelta;
 use rust_decimal::Decimal;
 
 use bot_core::market::{MarketWindow, PricePoint};
+use ndarray::{Array, Array2};
+use std::sync::Arc;
 
 /// A fired dislocation signal. Carries data, not a pre-formatted message —
 /// composing the human-readable reason is the notifier's job, not this pure
@@ -32,8 +34,15 @@ pub struct Signal {
 /// Pure detection logic: takes market state in, returns an optional signal
 /// out. No I/O, no real clock, no logging side effects.
 pub trait SignalEngine: Send + Sync {
-    /// Decides whether `window` represents a dislocation worth alerting on.
+    /// Takes a sliding window of historical and current ticks, returning
+    /// a Signal if one should be fired.
     fn evaluate(&self, window: &MarketWindow) -> Option<Signal>;
+}
+
+impl SignalEngine for Box<dyn SignalEngine> {
+    fn evaluate(&self, window: &MarketWindow) -> Option<Signal> {
+        self.as_ref().evaluate(window)
+    }
 }
 
 /// A [`SignalEngine`] that fires when the absolute percentage move between
@@ -269,6 +278,152 @@ impl SignalEngine for QuantSignalEngine {
             Some(TradeRecommendation::Sell)
         } else {
             None
+        };
+
+        if let Some(rec) = recommendation {
+            let first_tick = window.history.first()?;
+            let total_elapsed = window.current.ts - first_tick.ts;
+            let magnitude_pct = math::pct_change(first_tick.price, window.current.price).ok()?;
+            
+            Some(Signal {
+                pair: window.pair.clone(),
+                price: window.current.price,
+                magnitude_pct,
+                elapsed: total_elapsed,
+                recommendation: rec,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+pub struct AiSignalEngine {
+    pub session: std::sync::Mutex<ort::session::Session>,
+    pub model_path: std::path::PathBuf,
+    pub last_modified: std::sync::Mutex<std::time::SystemTime>,
+    pub rsi_period: usize,
+    pub macd_fast: usize,
+    pub macd_slow: usize,
+    pub macd_signal: usize,
+}
+
+impl AiSignalEngine {
+    pub fn new(model_path: &std::path::Path, rsi_period: usize, macd_fast: usize, macd_slow: usize, macd_signal: usize) -> anyhow::Result<Self> {
+        let session = ort::session::Session::builder().map_err(|e| anyhow::anyhow!("builder error: {:?}", e))?
+            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3).map_err(|e| anyhow::anyhow!("opt error: {:?}", e))?
+            .commit_from_file(model_path).map_err(|e| anyhow::anyhow!("model load error: {:?}", e))?;
+            
+        let metadata = std::fs::metadata(model_path)?;
+        let last_modified = metadata.modified()?;
+            
+        Ok(Self {
+            session: std::sync::Mutex::new(session),
+            model_path: model_path.to_path_buf(),
+            last_modified: std::sync::Mutex::new(last_modified),
+            rsi_period,
+            macd_fast,
+            macd_slow,
+            macd_signal,
+        })
+    }
+}
+
+impl SignalEngine for AiSignalEngine {
+    fn evaluate(&self, window: &MarketWindow) -> Option<Signal> {
+        // Hot-swapping check
+        if let Ok(metadata) = std::fs::metadata(&self.model_path) {
+            if let Ok(modified) = metadata.modified() {
+                let mut last = self.last_modified.lock().unwrap();
+                if modified > *last {
+                    tracing::info!("Model file updated! Hot-swapping AI Engine session...");
+                    let res: anyhow::Result<ort::session::Session> = (|| {
+                        let session = ort::session::Session::builder().map_err(|e| anyhow::anyhow!("builder error: {:?}", e))?
+                            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3).map_err(|e| anyhow::anyhow!("opt error: {:?}", e))?
+                            .commit_from_file(&self.model_path).map_err(|e| anyhow::anyhow!("load error: {:?}", e))?;
+                        Ok(session)
+                    })();
+                        
+                    match res {
+                        Ok(new_session) => {
+                            let mut session = self.session.lock().unwrap();
+                            *session = new_session;
+                            *last = modified;
+                            tracing::info!("Successfully hot-swapped new model.");
+                        },
+                        Err(e) => {
+                            tracing::error!("Failed to hot-swap model: {:?}", e);
+                        }
+                    }
+                }
+            }
+        }
+
+        if window.history.is_empty() {
+            return None;
+        }
+
+        let mut buckets: Vec<Decimal> = Vec::new();
+        let mut current_bucket_minute = -1;
+
+        for tick in window.history.iter().chain(std::iter::once(&window.current)) {
+            let minute = tick.ts.timestamp() / 60;
+            if minute != current_bucket_minute {
+                buckets.push(tick.price);
+                current_bucket_minute = minute;
+            } else {
+                if let Some(last) = buckets.last_mut() {
+                    *last = tick.price;
+                }
+            }
+        }
+
+        let min_buckets = std::cmp::max(self.rsi_period, self.macd_slow + self.macd_signal);
+        if buckets.len() <= min_buckets {
+            return None; 
+        }
+
+        let rsi = calculate_rsi(&buckets, self.rsi_period)?;
+        let (macd, macd_signal) = calculate_macd(&buckets, self.macd_fast, self.macd_slow, self.macd_signal)?;
+        let macd_diff = macd - macd_signal;
+        
+        let price_f32 = window.current.price.try_into().unwrap_or(0.0f32);
+        let rsi_f32 = rsi.try_into().unwrap_or(0.0f32);
+        let macd_f32 = macd.try_into().unwrap_or(0.0f32);
+        let signal_f32 = macd_signal.try_into().unwrap_or(0.0f32);
+        let diff_f32 = macd_diff.try_into().unwrap_or(0.0f32);
+
+        // Feature vector matches train.py: ['price', 'rsi', 'macd', 'macd_signal', 'macd_diff']
+        let input_array = Array2::from_shape_vec((1, 5), vec![price_f32, rsi_f32, macd_f32, signal_f32, diff_f32]).ok()?;
+        
+        // Convert to ort tensor.
+        let input_tensor = ort::value::Value::from_array(input_array).ok()?;
+        // Get input name
+        let mut session = self.session.lock().unwrap();
+        let input_name = session.inputs()[0].name().to_string();
+        
+        let inputs = ort::inputs![input_name => input_tensor];
+        let outputs = session.run(inputs).ok()?;
+        let output_value = &outputs[0];
+        
+        // RandomForest output is usually [batch_size, num_classes] or just [batch_size] for binary labels.
+        // skl2onnx outputs a sequence of labels (output 0) and probabilities (output 1).
+        // Let's grab the label tensor (output 0)
+        let label = match output_value.try_extract_tensor::<i64>() {
+            Ok(t) => {
+                let slice = t.1;
+                slice[0]
+            },
+            Err(_) => {
+                // Sometimes label is INT64 depending on scikit-learn
+                return None;
+            }
+        };
+
+        let recommendation = if label == 1 {
+            Some(TradeRecommendation::Buy)
+        } else {
+            Some(TradeRecommendation::Sell)
         };
 
         if let Some(rec) = recommendation {

@@ -1,0 +1,33 @@
+services:
+  botd:
+    build:
+      context: .
+      dockerfile: Dockerfile.botd
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    environment:
+      - BOT_DB_URL=sqlite:///app/data/bot_trader.db?mode=rwc
+      - BOT_ARCHIVE_DIR=/app/data/archives
+      - BOT_MODEL_PATH=/app/data/model.onnx
+      - BOT_SECRETS_FILE=/app/data/secrets.age
+    depends_on:
+      - ai_engine
+
+  ai_engine:
+    build:
+      context: .
+      dockerfile: Dockerfile.ai
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    environment:
+      - ARCHIVES_DIR=/app/data/archives
+      - MODEL_PATH=/app/data/model.onnx
+      - RETRAIN_INTERVAL_SECS=3600
+      - MIN_ACCURACY_THRESHOLD=0.55
+

@@ -10,7 +10,7 @@ use notify::notifier::{Notifier, Severity};
 use notify::router::{NotificationRouter, Route};
 use observer::observer::Observer;
 use rust_decimal::Decimal;
-use signal::engine::QuantSignalEngine;
+use signal::engine::{AiSignalEngine, QuantSignalEngine, SignalEngine};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -50,9 +50,20 @@ async fn main() -> Result<()> {
     };
     let router = NotificationRouter::new(vec![route], max_window, clock);
 
-    // Setup Engine (RSI(14), MACD(12, 26, 9))
+    // AI or Quant config
+    let use_ai = std::env::args().any(|arg| arg == "--use-ai");
     let max_window = chrono::TimeDelta::try_minutes(60).unwrap();
-    let engine = QuantSignalEngine::new(14, 12, 26, 9);
+    
+    let engine: Box<dyn SignalEngine> = if use_ai {
+        tracing::info!("Initializing AiSignalEngine...");
+        Box::new(AiSignalEngine::new(
+            std::path::Path::new("model.onnx"),
+            14, 12, 26, 9
+        )?)
+    } else {
+        tracing::info!("Initializing QuantSignalEngine...");
+        Box::new(QuantSignalEngine::new(14, 12, 26, 9))
+    };
 
     // Setup Executor (PaperTrader) using an in-memory DB
     let executor_pool = sqlx::sqlite::SqlitePoolOptions::new()

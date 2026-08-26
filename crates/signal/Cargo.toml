@@ -7,6 +7,10 @@ edition = "2024"
 bot_core = { path = "../core" }
 rust_decimal = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+ort = "2.0.0-rc.9"
+ndarray = "0.17.2"
+anyhow = "1.0.104"
+tracing = "0.1.44"
 
 [dev-dependencies]
 rust_decimal_macros = "1"

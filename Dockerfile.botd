@@ -1,0 +1,30 @@
+FROM ubuntu:24.04 as builder
+ENV DEBIAN_FRONTEND=noninteractive
+
+WORKDIR /usr/src/app
+
+# Install build dependencies and rustup
+RUN apt-get update && apt-get install -y curl pkg-config libssl-dev build-essential
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+# Copy source
+COPY . .
+
+# Build the bot daemon in release mode
+RUN cargo build --release --bin botd
+
+# Final runtime image
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Ensure data directory exists
+RUN mkdir -p /app/data
+
+COPY --from=builder /usr/src/app/target/release/botd /usr/local/bin/botd
+
+ENTRYPOINT ["botd", "--use-ai"]
