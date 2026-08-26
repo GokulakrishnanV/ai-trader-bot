@@ -56,3 +56,21 @@ pub struct Tick {
     /// UTC instant the price was observed at the source.
     pub ts: Timestamp,
 }
+
+/// A simple price observation at an instant in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PricePoint {
+    /// Price in quote-per-base units.
+    pub price: Decimal,
+    /// UTC instant the price was observed.
+    pub ts: Timestamp,
+}
+
+/// A time-bound window of market observations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarketWindow {
+    /// The most recent price observation.
+    pub current: PricePoint,
+    /// Historical price observations within the time window, ordered chronologically.
+    pub history: Vec<PricePoint>,
+}

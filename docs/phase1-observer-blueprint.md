@@ -8,21 +8,40 @@ This document is the architect's spec. You hand sections of it to Claude Code as
 
 ---
 
+## Conventions (ratified during build)
+
+Cross-cutting rules settled while building the early units. They bind every crate; CLAUDE.md mirrors the load-bearing ones.
+
+**Crate naming.** Workspace packages take a `bot_` prefix on the **package name** to avoid collisions with `std`/ecosystem crates — `core` collides with Rust's built-in `core` (its derive macros emit `core::` paths that misresolve and break doc-test compilation). Directory names under `crates/` stay unprefixed. So: package `bot_core`, directory `crates/core/`; likewise `bot_signal`, `bot_notify`, and so on. Dependents refer to the package name: `bot_core = { path = "../core" }`.
+
+**Domain vocabulary lives in `bot_core`.** Shared types — `Pair`, `PoolId`, `Tick`, `PricePoint`, `MarketSnapshot`, `Signal` — live in `bot_core`, not in the crate that happens to produce them. The reason is the dependency rule: if `Tick` lived in `datasource`, then `observer` (and anything else naming a price) would have to depend on the network-heavy crate, and `signal`'s purity could leak. Putting the vocabulary in core makes a `signal → datasource` dependency structurally impossible. Each functional crate then contributes only *behavior* + its own *error* type (e.g. `datasource` owns the `MarketDataSource` trait, `DataError`, `TickStream`, and the mock — nothing more). Pure mechanical conversions (e.g. `From<&Tick> for PricePoint`, which just drops the pair) also live in core; the *policy* of when to convert belongs to the caller (the observer).
+
+**Numeric representation — never `f64` for money.**
+- *Token amounts* are integer **base units** (the smallest on-chain unit). Model as a newtype carrying scale: `TokenAmount { raw: u128, decimals: u8 }`. `u128` is mandatory — 18-decimal tokens (1 ETH = 10¹⁸ wei) overflow `u64`. The newtype prevents mixing differently-scaled amounts or confusing raw with human units.
+- *Prices, percentages, ratios, slippage factors* are `rust_decimal::Decimal` — exact decimal arithmetic with an explicit, deterministic rounding mode. No `f64` anywhere in `bot_core` math.
+- *Boundary conversion (Unit 6):* Alloy yields `U256` from on-chain reads; convert to `u128` at the datasource boundary with a **checked** conversion that errors on overflow, keeping `bot_core` free of any chain dependency.
+
+**Percentage moves are not symmetric.** A +5% then −5% does not return to the start. Test both the symmetric case (100→95 = −5.0% exactly) and the asymmetric one (105→100 = −4.7619…%, *not* −5%). For terminating results assert exact `Decimal` equality (no epsilon); for repeating results round to a documented scale (e.g. 4 dp) and assert exact equality, so the test pins the rounding rather than tolerating drift.
+
+**Errors — one focused enum per domain/module.** Not a crate-wide `CoreError` grab-bag (callers shouldn't see variants that can't occur for the function they called) and not one type per function (boilerplate without payoff). Group by domain: `MathError { ZeroBaseline, Overflow }` now, a sibling enum per module as they appear. `thiserror` in library crates, `anyhow` at the binary boundary. A function's signature should state precisely how it can fail.
+
+---
+
 ## 1. Workspace structure
 
 A Cargo **workspace** of small crates. This isn't ceremony — physical crate boundaries make it *impossible* for one module to reach into another's internals, which is exactly the discipline that keeps later phases bolt-on rather than rewrite. (A single crate with modules is a valid simpler alternative; the workspace is recommended because the trait seams become compiler-enforced.)
 
 ```
-trading-bot/
+bot_trader/
 ├── Cargo.toml                 # [workspace] members
 ├── crates/
-│   ├── core/                  # pure domain types + math. NO I/O. 100% unit-tested.
+│   ├── core/                  # shared domain vocabulary + math. NO I/O. 100% unit-tested.
 │   ├── config/                # load + validate configuration
 │   ├── secrets/               # SecretStore trait, encryption-at-rest, redaction
 │   ├── telemetry/             # tracing/logging setup
-│   ├── datasource/            # MarketDataSource trait + live EVM impl + mock
+│   ├── datasource/            # MarketDataSource trait + DataError + mock (live EVM impl: later)
 │   ├── signal/                # SignalEngine: pure detection logic
-│   ├── notify/                # Notifier trait + Telegram + SMTP + spy
+│   ├── notify/                # Notifier trait + router + spy (live Telegram/SMTP: later unit)
 │   └── observer/              # orchestration: wires everything, runs the loop
 └── bin/
     └── botd/                  # thin binary entrypoint (arg parsing → observer)
@@ -43,17 +62,26 @@ This is *the* critical boundary. The live implementation talks to an EVM RPC/dat
 ```rust
 #[async_trait]
 pub trait MarketDataSource: Send + Sync {
-    /// Stream of normalized price/pool ticks for the watched pairs.
+    /// Subscribe to a normalized tick stream for the requested pairs.
+    /// Per-item `Result` so a transient error surfaces inline without ending the stream.
     async fn subscribe(&self, pairs: &[Pair]) -> Result<TickStream, DataError>;
 
-    /// Point-in-time pool state (reserves, liquidity, last price).
-    async fn pool_state(&self, pool: PoolId) -> Result<PoolState, DataError>;
+    // pool_state(&self, pool: PoolId) -> Result<PoolState, DataError>
+    // DEFERRED to Phase 2 — see note below.
 }
 ```
 
+`Pair`, `PoolId`, and `Tick` come from `bot_core` (see Conventions); `datasource` adds only the trait, `DataError`, the mock, and the stream alias:
+
+```rust
+type TickStream = Pin<Box<dyn Stream<Item = Result<Tick, DataError>> + Send>>;
+```
+
+**`pool_state` is deferred to Phase 2.** Nothing in Phase 1 consumes pool reserves (the threshold engine reads only `PricePoint`), so the method has no caller and `PoolState` has no consumer to define its shape. Add it — with its test — when a Phase-2 dislocation rule actually needs reserves/liquidity and can say whether it wants raw reserves, `sqrtPriceX96`, or tick liquidity. Adding a trait method later is a cheap, localized change; threading a guessed contract through every impl now is not.
+
 ### 2.2 `Notifier` — the human-communication seam
 
-Telegram and SMTP are two implementations; tests use a `SpyNotifier` that records calls instead of sending.
+Telegram and SMTP are the eventual live implementations, but they are **deferred** — built in their own unit when a test demands them, so Phase-1 notify work pulls in no `teloxide`/`lettre`. This unit defines the trait, a `SpyNotifier` that records calls, and the `NotificationRouter`. The `Notification` payload, the ordered `Severity` ladder, and the router/dedup shape are specified in §4.
 
 ```rust
 #[async_trait]
@@ -132,6 +160,47 @@ Use **`tracing`** + **`tracing-subscriber`** with structured **JSON** output. Sp
   - a `--dry-run` mode that routes everything to logs only.
 - A `NotificationRouter` fans one `Notification` out to the enabled `Notifier`s and records per-channel success/failure (logged as above).
 
+**Payload & routing types (ratified):**
+
+```rust
+/// A message destined for the human operator.
+pub struct Notification {
+    pub severity: Severity,
+    pub kind: NotificationKind,
+}
+
+/// Either a structured signal event or a free-form system message.
+pub enum NotificationKind {
+    Signal(Signal),   // structured — kept intact so each channel formats it its own way
+    System(String),   // startup, errors, heartbeats
+}
+
+/// Ordered severity ladder, shared with the logging hotspot table in §3.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity { Debug, Info, Warn, Error }
+```
+
+- **Keep the `Signal` structured in the payload** — do not pre-flatten to a `String` at construction, or every channel is stuck with identical text (Telegram markdown vs. plain-text email differ).
+- **Dedup on a deliberate identity, not the whole struct.** A `dedup_key()` derived from the signal's *type + pair* (not its momentary price or timestamp), so two reports of the same dislocation that differ only in a rounded price still collapse to one. Severity is part of the key (an INFO and an ERROR about the same thing are worth seeing separately); make that explicit in the test rather than inheriting it from a blanket `derive`.
+- **Router shape:** `NotificationRouter::new(routes, dedup_window, clock)` where `dedup_window: TimeDelta` is set at construction (configurable, not a compile-time constant) and `clock: impl Clock` is the same seam from §2.4 — which is what makes the dedup test deterministic under `FakeClock`.
+- **Live impls are deferred.** Define only the trait, `SpyNotifier`, and `NotificationRouter` here; `TelegramNotifier`/`SmtpNotifier` get their own unit (with a `MockTransport` seam) when a test demands them. No stubs — an empty stub is untested code in disguise.
+
+---
+
+## The observer loop (contract, Unit 7)
+
+The `observer` wires `MarketDataSource` → `SignalEngine` → `NotificationRouter`, but its logic is split so the decision-making is testable without I/O:
+
+- **`process_tick(&mut self, tick: Tick)` — the synchronous, deterministic core.** Converts the tick to a `PricePoint`, builds the `MarketSnapshot`, calls `evaluate`, and on a fired signal hands a `Notification` to the router. Unit tests drive ticks through this directly.
+- **`run_stream(stream: TickStream)` — a thin async driver.** Pulls items and feeds the `Ok` ones to `process_tick`. This is the only async part — the same split as keeping `SignalEngine` pure and isolating the I/O driver.
+
+Ratified rules for this loop:
+
+- **Event-time, never wall-clock.** The snapshot's `current` and `reference` timestamps are the *ticks' own* `ts`, never `clock.now()`. The injected `Clock` serves only `run_stream` concerns (heartbeat, staleness logging); if `process_tick` never reads it, don't thread `Clock` through that path just for symmetry.
+- **Rolling reference holds `last_tick: Option<PricePoint>`**, updated after each *successful* tick. A cold start (`None`) produces no signal. An **`Err` item must not advance the reference** — an error is not a tick and must not poison the next comparison.
+- **Notification failure is non-fatal.** A dead Telegram/SMTP channel is logged at ERROR (per §3) and swallowed — it never halts the observer or propagates as fatal. Decide what, if anything, in `process_tick` is genuinely fatal in Phase 1; if nothing is, prefer `-> ()` over a `Result` you never populate, and if you keep a `Result`, document that notify failures don't flow into it.
+- **The `Signal → Severity` mapping has a defined home.** Where a fired signal becomes a `Notification { severity }` is an explicit decision with its own test, not an accident of construction. Phase 1 maps signals to `Info`; pin that deliberately so the first `Warn`-worthy signal has a place to live.
+
 ---
 
 ## 5. Secrets & encryption at rest
@@ -155,7 +224,7 @@ Start in `core` and `signal` (pure, no I/O). Each spec is **Given / When / Then*
 
 **`core` — money math (where silent bugs cost the most):**
 
-1. *Percentage move.* Given price 100.0 then 105.0, when computing pct change, then result is +5.0% (within epsilon). Include the reverse (−5.0%) and a zero-baseline guard (must not divide by zero — returns an error, not `NaN`).
+1. *Percentage move.* Given price 100 then 105, pct change is +5.0% exactly. Add the symmetric down-move (100→95 = −5.0%) and the **asymmetric** case (105→100 = −4.7619…% rounded to a documented scale — *not* −5%, since percentage moves aren't symmetric). Add a zero-baseline guard returning `MathError::ZeroBaseline`, never `NaN`. Quantities are `Decimal`; assert exact equality, no epsilon.
 2. *Decimal/unit conversion.* Given a token with 6 decimals and a raw amount of 1_500_000, when converting to human units, then result is 1.5 — and round-trips back exactly. (Off-by-decimals bugs are the classic money-loser; pin them now.)
 3. *Slippage-adjusted output.* Given expected out 1000 and slippage tolerance 0.5%, when computing min-acceptable out, then result is 995.
 
@@ -180,7 +249,7 @@ Start in `core` and `signal` (pure, no I/O). Each spec is **Given / When / Then*
 
 ## 7. Suggested crates (verify versions when you start)
 
-`tokio`, `async-trait`, `tracing` + `tracing-subscriber`, `serde` + `serde_json`, `config`, `thiserror` + `anyhow`, `secrecy`, `zeroize`, `age` (or `chacha20poly1305`), `lettre` (SMTP), `teloxide` or `reqwest` (Telegram), and **`alloy`** for EVM — note `ethers-rs` is deprecated, so ignore older tutorials that use it.
+`tokio`, `async-trait`, `tracing` + `tracing-subscriber`, `serde` + `serde_json`, `config`, `thiserror` + `anyhow`, `rust_decimal` (prices/percentages), `chrono` (`Timestamp`/`TimeDelta`), `secrecy`, `zeroize`, `age` (or `chacha20poly1305`), and **`alloy`** for EVM. `lettre` (SMTP) and `teloxide`/`reqwest` (Telegram) are pulled in only when the deferred live-notifier unit is built. Note `ethers-rs` is deprecated — ignore older tutorials that use it.
 
 ---
 

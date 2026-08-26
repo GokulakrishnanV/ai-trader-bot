@@ -39,6 +39,11 @@ impl Timestamp {
     pub fn from_utc(dt: DateTime<Utc>) -> Self {
         Timestamp(dt)
     }
+
+    /// Returns the number of non-leap seconds since January 1, 1970 00:00:00 UTC.
+    pub fn timestamp(&self) -> i64 {
+        self.0.timestamp()
+    }
 }
 
 impl Sub for Timestamp {

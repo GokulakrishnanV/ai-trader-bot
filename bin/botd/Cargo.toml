@@ -8,4 +8,21 @@ name = "botd"
 path = "src/main.rs"
 
 [dependencies]
-telemetry = { path = "../../crates/telemetry" }
+telemetry   = { path = "../../crates/telemetry" }
+bot_core    = { path = "../../crates/core" }
+signal      = { path = "../../crates/signal" }
+secrets     = { path = "../../crates/secrets" }
+notify      = { path = "../../crates/notify" }
+datasource  = { path = "../../crates/datasource" }
+observer    = { path = "../../crates/observer" }
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+anyhow = "1.0"
+alloy = { version = "2.4.1", features = ["full"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+rust_decimal = "1.42.1"
+secrecy = "0.8"
+dotenvy = "0.15"

@@ -6,3 +6,6 @@
 .env.*
 temp.txt
 cache/
+
+#Mac OS
+.DS_Store

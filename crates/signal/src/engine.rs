@@ -6,32 +6,9 @@ use bot_core::math;
 use chrono::TimeDelta;
 use rust_decimal::Decimal;
 
-/// A price observed at an instant. The unit vocabulary `SignalEngine` reasons
-/// in — the datasource crate's richer `Tick` (pair, pool, etc.) is out of
-/// scope for this pure-math unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PricePoint {
-    /// Price in any consistent unit (e.g. quote-per-base).
-    pub price: Decimal,
-    /// UTC instant the price was observed.
-    pub ts: Timestamp,
-}
+use bot_core::market::{MarketWindow, PricePoint};
 
-/// The input to [`SignalEngine::evaluate`]: the current tick, plus the
-/// reference tick to measure deviation against. `reference` is `None` on
-/// cold start (no prior tick yet) — the caller (the observer's rolling
-/// window), not the engine, owns how `reference` is chosen. `current` and
-/// `reference` must be the same instrument/unit (e.g. both quote-per-base
-/// for the same pair) — the engine has no way to detect a mismatch, and
-/// `pct_change` across two different units would produce a meaningless
-/// percentage and could still fire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MarketSnapshot {
-    /// The tick being evaluated.
-    pub current: PricePoint,
-    /// The baseline tick to compare `current` against, if one exists yet.
-    pub reference: Option<PricePoint>,
-}
+
 
 /// A fired dislocation signal. Carries data, not a pre-formatted message —
 /// composing the human-readable reason is the notifier's job, not this pure
@@ -48,22 +25,10 @@ pub struct Signal {
 }
 
 /// Pure detection logic: takes market state in, returns an optional signal
-/// out. No I/O, no real clock, no logging side effects — see blueprint §2.5.
+/// out. No I/O, no real clock, no logging side effects.
 pub trait SignalEngine: Send + Sync {
-    /// Decides whether `snapshot` represents a dislocation worth alerting on.
-    ///
-    /// # Returns
-    /// `Some(Signal)` if the deviation strictly exceeds the configured
-    /// threshold (compared against [`math::pct_change`]'s 4-decimal-place
-    /// rounded result, not infinite precision) and occurred within `[0,
-    /// max_window)` of elapsed time — i.e. `current` at or after
-    /// `reference`, and strictly before the window closes. `None` otherwise,
-    /// including when: `snapshot.reference` is absent; the deviation cannot
-    /// be computed (a zero-priced or overflowing reference); or `current`
-    /// predates `reference` (out-of-order delivery, or a backward clock
-    /// step — seeing this should be treated as a data-quality problem by the
-    /// caller, not a fast move).
-    fn evaluate(&self, snapshot: &MarketSnapshot) -> Option<Signal>;
+    /// Decides whether `window` represents a dislocation worth alerting on.
+    fn evaluate(&self, window: &MarketWindow) -> Option<Signal>;
 }
 
 /// A [`SignalEngine`] that fires when the absolute percentage move between
@@ -72,43 +37,59 @@ pub trait SignalEngine: Send + Sync {
 /// is strictly-exceeded and the window's upper bound is strictly-exceeded —
 /// equal to either does not fire (pinned by tests); a zero or negative
 /// elapsed is handled per [`SignalEngine::evaluate`]'s contract.
-pub struct ThresholdSignalEngine {
+pub struct TwapSignalEngine {
     threshold_pct: Decimal,
     max_window: TimeDelta,
 }
 
-impl ThresholdSignalEngine {
-    /// Creates an engine that fires on moves exceeding `threshold_pct` within
-    /// `max_window`.
-    ///
-    /// # Arguments
-    /// * `threshold_pct` — minimum absolute percentage deviation to fire on
-    ///   (e.g. `2` for "more than 2%"). Deviation exactly equal to this does
-    ///   not fire.
-    /// * `max_window` — maximum elapsed time between `reference` and
-    ///   `current` for the move to count. Elapsed time exactly equal to this
-    ///   does not fire.
+impl TwapSignalEngine {
     pub fn new(threshold_pct: Decimal, max_window: TimeDelta) -> Self {
-        ThresholdSignalEngine {
+        TwapSignalEngine {
             threshold_pct,
             max_window,
         }
     }
 }
 
-impl SignalEngine for ThresholdSignalEngine {
-    fn evaluate(&self, snapshot: &MarketSnapshot) -> Option<Signal> {
-        let reference = snapshot.reference?;
-        let magnitude_pct = math::pct_change(reference.price, snapshot.current.price).ok()?;
-        let elapsed = snapshot.current.ts - reference.ts;
+impl SignalEngine for TwapSignalEngine {
+    fn evaluate(&self, window: &MarketWindow) -> Option<Signal> {
+        if window.history.is_empty() {
+            return None;
+        }
 
-        if magnitude_pct.abs() > self.threshold_pct
-            && elapsed >= TimeDelta::zero()
-            && elapsed < self.max_window
-        {
+        let first = window.history.first()?;
+        let total_elapsed = window.current.ts - first.ts;
+        if total_elapsed < TimeDelta::zero() || total_elapsed >= self.max_window {
+            return None;
+        }
+
+        // Calculate TWAP
+        let mut sum_price_time = Decimal::ZERO;
+        let mut prev_tick = first;
+
+        for tick in window.history.iter().skip(1).chain(std::iter::once(&window.current)) {
+            let duration = (tick.ts - prev_tick.ts).num_seconds();
+            if duration > 0 {
+                sum_price_time += prev_tick.price * Decimal::from(duration);
+            }
+            prev_tick = tick;
+        }
+
+        let total_seconds = total_elapsed.num_seconds();
+        let twap = if total_seconds == 0 {
+            let sum: Decimal = window.history.iter().chain(std::iter::once(&window.current)).map(|t| t.price).sum();
+            let count = Decimal::from(window.history.len() + 1);
+            sum / count
+        } else {
+            sum_price_time / Decimal::from(total_seconds)
+        };
+
+        let magnitude_pct = math::pct_change(twap, window.current.price).ok()?;
+
+        if magnitude_pct.abs() > self.threshold_pct {
             Some(Signal {
                 magnitude_pct,
-                elapsed,
+                elapsed: total_elapsed,
             })
         } else {
             None
@@ -122,7 +103,8 @@ mod tests {
     use chrono::{TimeDelta, TimeZone, Utc};
     use rust_decimal_macros::dec;
 
-    use crate::engine::{MarketSnapshot, PricePoint, SignalEngine, ThresholdSignalEngine};
+    use crate::engine::{SignalEngine, TwapSignalEngine};
+    use bot_core::market::{MarketWindow, PricePoint};
 
     fn ts(hour: u32, min: u32, sec: u32) -> Timestamp {
         Timestamp::from_utc(Utc.with_ymd_and_hms(2024, 1, 1, hour, min, sec).unwrap())
@@ -138,17 +120,17 @@ mod tests {
     fn engine(
         threshold_pct: rust_decimal::Decimal,
         max_window: TimeDelta,
-    ) -> ThresholdSignalEngine {
-        ThresholdSignalEngine::new(threshold_pct, max_window)
+    ) -> TwapSignalEngine {
+        TwapSignalEngine::new(threshold_pct, max_window)
     }
 
     /// Test 4: no signal on calm market — deviation within the threshold band.
     #[test]
     fn no_signal_on_calm_market() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = MarketSnapshot {
+        let snapshot = MarketWindow {
             current: point(dec!(101), 0, 1, 0),
-            reference: Some(point(dec!(100), 0, 0, 0)),
+            history: vec![point(dec!(100), 0, 0, 0)],
         };
         assert!(e.evaluate(&snapshot).is_none());
     }
@@ -158,9 +140,9 @@ mod tests {
     #[test]
     fn signal_on_dislocation() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = MarketSnapshot {
+        let snapshot = MarketWindow {
             current: point(dec!(105), 0, 1, 0),
-            reference: Some(point(dec!(100), 0, 0, 0)),
+            history: vec![point(dec!(100), 0, 0, 0)],
         };
         let signal = e.evaluate(&snapshot).expect("expected a signal to fire");
         assert_eq!(signal.magnitude_pct, dec!(5.0000));
@@ -171,9 +153,9 @@ mod tests {
     #[test]
     fn signal_on_downward_dislocation() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = MarketSnapshot {
+        let snapshot = MarketWindow {
             current: point(dec!(95), 0, 1, 0),
-            reference: Some(point(dec!(100), 0, 0, 0)),
+            history: vec![point(dec!(100), 0, 0, 0)],
         };
         let signal = e.evaluate(&snapshot).expect("expected a signal to fire");
         assert_eq!(signal.magnitude_pct, dec!(-5.0000));
@@ -184,9 +166,9 @@ mod tests {
     #[test]
     fn threshold_boundary_equal_does_not_fire() {
         let e = engine(dec!(5), TimeDelta::seconds(120));
-        let snapshot = MarketSnapshot {
+        let snapshot = MarketWindow {
             current: point(dec!(105), 0, 1, 0),
-            reference: Some(point(dec!(100), 0, 0, 0)),
+            history: vec![point(dec!(100), 0, 0, 0)],
         };
         assert!(e.evaluate(&snapshot).is_none());
     }
@@ -196,9 +178,9 @@ mod tests {
     #[test]
     fn threshold_boundary_just_over_fires() {
         let e = engine(dec!(5), TimeDelta::seconds(120));
-        let snapshot = MarketSnapshot {
+        let snapshot = MarketWindow {
             current: point(dec!(105.01), 0, 1, 0),
-            reference: Some(point(dec!(100), 0, 0, 0)),
+            history: vec![point(dec!(100), 0, 0, 0)],
         };
         assert!(e.evaluate(&snapshot).is_some());
     }
@@ -208,9 +190,9 @@ mod tests {
     #[test]
     fn time_windowed_move_fires_within_window() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = MarketSnapshot {
+        let snapshot = MarketWindow {
             current: point(dec!(103), 0, 1, 0),
-            reference: Some(point(dec!(100), 0, 0, 0)),
+            history: vec![point(dec!(100), 0, 0, 0)],
         };
         assert!(e.evaluate(&snapshot).is_some());
     }
@@ -220,9 +202,9 @@ mod tests {
     #[test]
     fn time_windowed_move_does_not_fire_outside_window() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = MarketSnapshot {
+        let snapshot = MarketWindow {
             current: point(dec!(103), 0, 5, 0),
-            reference: Some(point(dec!(100), 0, 0, 0)),
+            history: vec![point(dec!(100), 0, 0, 0)],
         };
         assert!(e.evaluate(&snapshot).is_none());
     }
@@ -232,9 +214,9 @@ mod tests {
     #[test]
     fn window_boundary_equal_does_not_fire() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = MarketSnapshot {
+        let snapshot = MarketWindow {
             current: point(dec!(103), 0, 2, 0),
-            reference: Some(point(dec!(100), 0, 0, 0)),
+            history: vec![point(dec!(100), 0, 0, 0)],
         };
         assert!(e.evaluate(&snapshot).is_none());
     }
@@ -243,9 +225,9 @@ mod tests {
     #[test]
     fn no_reference_yields_no_signal() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = MarketSnapshot {
+        let snapshot = MarketWindow {
             current: point(dec!(103), 0, 0, 0),
-            reference: None,
+            history: vec![],
         };
         assert!(e.evaluate(&snapshot).is_none());
     }
@@ -255,9 +237,9 @@ mod tests {
     #[test]
     fn zero_baseline_reference_yields_no_signal() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = MarketSnapshot {
+        let snapshot = MarketWindow {
             current: point(dec!(103), 0, 1, 0),
-            reference: Some(point(dec!(0), 0, 0, 0)),
+            history: vec![point(dec!(0), 0, 0, 0)],
         };
         assert!(e.evaluate(&snapshot).is_none());
     }
@@ -268,9 +250,9 @@ mod tests {
     #[test]
     fn negative_elapsed_does_not_fire() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = MarketSnapshot {
+        let snapshot = MarketWindow {
             current: point(dec!(100), 0, 0, 0),
-            reference: Some(point(dec!(105), 0, 1, 0)),
+            history: vec![point(dec!(105), 0, 1, 0)],
         };
         assert!(e.evaluate(&snapshot).is_none());
     }
@@ -281,9 +263,9 @@ mod tests {
     #[test]
     fn zero_elapsed_fires_if_threshold_exceeded() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = MarketSnapshot {
+        let snapshot = MarketWindow {
             current: point(dec!(105), 0, 0, 0),
-            reference: Some(point(dec!(100), 0, 0, 0)),
+            history: vec![point(dec!(100), 0, 0, 0)],
         };
         let signal = e.evaluate(&snapshot).expect("expected a signal to fire");
         assert_eq!(signal.elapsed, TimeDelta::zero());

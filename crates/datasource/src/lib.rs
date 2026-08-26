@@ -3,6 +3,7 @@
 
 pub mod mock;
 pub mod source;
+pub mod evm;
 
 pub use mock::MockMarketDataSource;
 pub use source::{DataError, MarketDataSource, TickStream};

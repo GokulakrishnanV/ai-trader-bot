@@ -4,11 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+alloy = { version = "2.4.1", features = ["full"] }
 async-trait = "0.1"
 bot_core    = { path = "../core" }
 futures     = "0.3"
 thiserror   = "2"
+tokio-stream = "0.1.19"
+rust_decimal = "1.42.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
-chrono = { version = "0.4", default-features = false, features = ["std"] }
 tokio  = { version = "1", features = ["rt", "macros"] }

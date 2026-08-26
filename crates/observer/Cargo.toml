@@ -2,3 +2,24 @@
 name = "observer"
 version = "0.1.0"
 edition = "2024"
+
+[dependencies]
+bot_core   = { path = "../core" }
+datasource = { path = "../datasource" }
+notify     = { path = "../notify" }
+signal     = { path = "../signal" }
+thiserror  = "2"
+rust_decimal = "1.42.1"
+tracing    = "0.1"
+serde      = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono     = "0.4"
+
+[dev-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+tokio  = { version = "1", features = ["rt", "macros"] }
+
+# futures is needed for StreamExt::next() when consuming TickStream
+# async-trait is not needed — Observer does not impl a trait with async methods
+[dependencies.futures]
+version = "0.3"

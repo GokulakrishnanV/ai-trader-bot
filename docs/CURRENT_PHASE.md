@@ -4,12 +4,12 @@ This file defines the **active phase** and its binding constraints. It is the on
 
 ## Active phase
 
-**Phase 1 — Read-only market observer.**
-Detailed design: `docs/phase1-observer-blueprint.md`.
+**Phase 2 — Signal refinement.**
+Detailed design: `docs/phase2-signal-refinement-blueprint.md`.
 
 ## Goal
 
-Run as a tireless daemon that ingests live on-chain (EVM L2) market data, logs it at every hotspot, evaluates a crude configurable signal, and notifies the human via Telegram and/or email with its reasoning. Establish the testing patterns, trait seams, and security/logging foundations that every later phase builds on.
+Transition the basic tick-by-tick observer into a robust, time-aware Signal Engine. Implement a Time-Weighted Average Price (TWAP) deviation signal and add disk-based persistence for the rolling memory buffer so that the daemon can be restarted without losing its historical context.
 
 ## In scope
 
