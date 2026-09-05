@@ -4,11 +4,13 @@
 /secrets/
 .env
 .env.*
+!.env.example
 temp.txt
 cache/
 
 #Mac OS
 .DS_Store
+._*
 
 #python
 venv/

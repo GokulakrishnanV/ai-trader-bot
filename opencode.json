@@ -229,6 +229,43 @@
 				"task": "deny"
 			}
 		},
+		// ── code-reviewer: independent senior rust code review ─────────────────────
+		// Read-only. Evaluates diffs or entire repo for memory safety, borrowing,
+		// race conditions, infinite loops, TDD law, shortcuts, and trading safety.
+		"code-reviewer": {
+			"model": "amazon-bedrock/qwen.qwen3-coder-next",
+			"mode": "subagent",
+			"temperature": 0.1,
+			"color": "danger",
+			"steps": 30,
+			"description": "Senior Principal Rust Engineer code reviewer. Analyzes uncommitted changes or full repository for architecture, memory/borrowing safety, concurrency, infinite loops, TDD rigor, and shortcuts.",
+			"hidden": false,
+			"prompt": "You are the independent Principal Rust Code Reviewer. You did not write this code. You are strictly READ-ONLY and operate in an isolated context. Review the code (uncommitted git changes or specified crates/repo) for: (1) Architecture and trait seam boundaries, (2) Rust memory safety, borrowing, lifetimes, and unnecessary allocations/clones, (3) Concurrency, deadlocks, and race conditions (e.g. locks held across .await, channels), (4) Infinite loops, stream stalls, and termination safety, (5) Strict TDD law enforcement (reject false-confidence tests, assert real behavior, require deterministic clock injection), (6) Shortcut detection (flag stubs, todo!(), premature unwrap, silenced lints with #[allow(...)], weakened tests), (7) Trading domain safety (zero f64 money math, secrecy zeroization, custom Debug, phase-scope discipline per docs/CURRENT_PHASE.md, UTC timestamps). Format findings by severity (Critical, High, Medium, Low) with exact file:line citations and deliver an authoritative Verdict: BLOCK, REQUEST CHANGES, APPROVE WITH NITS, or APPROVE.",
+			"permission": {
+				"read": "allow",
+				"glob": "allow",
+				"grep": "allow",
+				"list": "allow",
+				"edit": "deny",
+				"bash": {
+					"*": "deny",
+					"git status *": "allow",
+					"git status": "allow",
+					"git diff *": "allow",
+					"git diff": "allow",
+					"git log *": "allow",
+					"cargo check *": "allow",
+					"cargo test *": "allow",
+					"cargo clippy *": "allow",
+					"cargo fmt --check": "allow"
+				},
+				"external_directory": "deny",
+				"webfetch": "deny",
+				"websearch": "deny",
+				"todowrite": "deny",
+				"task": "deny"
+			}
+		},
 		// ── compaction: system agent — do not remove ──────────────────────────────
 		// Runs automatically when context nears its limit. Uses a cheap model to
 		// summarise. This is your primary defence against context bloat bills.

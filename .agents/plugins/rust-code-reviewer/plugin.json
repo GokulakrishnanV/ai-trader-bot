@@ -1,0 +1,5 @@
+{
+  "name": "rust-code-reviewer",
+  "version": "1.0.0",
+  "description": "Dedicated Principal Rust Engineer code review subagent and skill for comprehensive code, architecture, and safety reviews."
+}
