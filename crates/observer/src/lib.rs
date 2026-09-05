@@ -192,4 +192,34 @@ mod tests {
         assert!(matches!(result, Err(ObserverError::Subscribe(_))));
         assert!(spy.calls().is_empty());
     }
+
+    /// OB-8: Multi-pair isolation. Ticks for BTC/USDC must not enter ETH/USDC history window.
+    #[tokio::test]
+    async fn multi_pair_buffers_do_not_contaminate_history() {
+        let (mut obs, spy) = make_observer("5").await;
+
+        // Ingest ETH at 2000
+        obs.process_tick(Tick {
+            pair: Pair::new("ETH/USDC"),
+            price: "2000".parse().unwrap(),
+            ts: ts(0),
+        }).await;
+
+        // Ingest BTC at 60000
+        obs.process_tick(Tick {
+            pair: Pair::new("BTC/USDC"),
+            price: "60000".parse().unwrap(),
+            ts: ts(10),
+        }).await;
+
+        // Ingest ETH at 2010 (0.5% move from 2000, nowhere near 5% threshold)
+        // If BTC(60000) was in ETH history, this would fire a false ~96% crash signal!
+        obs.process_tick(Tick {
+            pair: Pair::new("ETH/USDC"),
+            price: "2010".parse().unwrap(),
+            ts: ts(20),
+        }).await;
+
+        assert!(spy.calls().is_empty(), "ETH window must not be contaminated by BTC tick!");
+    }
 }

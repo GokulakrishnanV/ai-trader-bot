@@ -8,8 +8,16 @@ use chrono::TimeDelta;
 use rust_decimal::Decimal;
 
 use bot_core::market::{MarketWindow, PricePoint};
-use ndarray::{Array, Array2};
-use std::sync::Arc;
+use ndarray::Array2;
+
+/// Typed errors that can occur during signal engine initialization or operation.
+#[derive(Debug, thiserror::Error)]
+pub enum SignalError {
+    #[error("Failed to initialize ONNX session: {0}")]
+    SessionInit(String),
+    #[error("I/O error loading model: {0}")]
+    Io(#[from] std::io::Error),
+}
 
 /// A fired dislocation signal. Carries data, not a pre-formatted message —
 /// composing the human-readable reason is the notifier's job, not this pure
@@ -36,11 +44,11 @@ pub struct Signal {
 pub trait SignalEngine: Send + Sync {
     /// Takes a sliding window of historical and current ticks, returning
     /// a Signal if one should be fired.
-    fn evaluate(&self, window: &MarketWindow) -> Option<Signal>;
+    fn evaluate(&self, window: &MarketWindow<'_>) -> Option<Signal>;
 }
 
 impl SignalEngine for Box<dyn SignalEngine> {
-    fn evaluate(&self, window: &MarketWindow) -> Option<Signal> {
+    fn evaluate(&self, window: &MarketWindow<'_>) -> Option<Signal> {
         self.as_ref().evaluate(window)
     }
 }
@@ -57,6 +65,14 @@ pub struct TwapSignalEngine {
 }
 
 impl TwapSignalEngine {
+    /// Creates a new [`TwapSignalEngine`].
+    ///
+    /// # Arguments
+    /// * `threshold_pct` — The percentage dislocation threshold (e.g. `2.0` for 2%).
+    /// * `max_window` — The maximum time window allowed for the price move.
+    ///
+    /// # Returns
+    /// An instantiated [`TwapSignalEngine`].
     pub fn new(threshold_pct: Decimal, max_window: TimeDelta) -> Self {
         TwapSignalEngine {
             threshold_pct,
@@ -66,7 +82,7 @@ impl TwapSignalEngine {
 }
 
 impl SignalEngine for TwapSignalEngine {
-    fn evaluate(&self, window: &MarketWindow) -> Option<Signal> {
+    fn evaluate(&self, window: &MarketWindow<'_>) -> Option<Signal> {
         if window.history.is_empty() {
             return None;
         }
@@ -123,8 +139,43 @@ impl SignalEngine for TwapSignalEngine {
 
 // --- Quant Engine Math ---
 
+/// Extracts 1-minute close price buckets from history and current price points,
+/// forward-filling any missing minutes with the previous bucket's closing price.
+/// Gap filling is capped at 120 minutes to prevent unbounded memory allocation.
+pub fn extract_minute_buckets(history: &[PricePoint], current: &PricePoint) -> Vec<Decimal> {
+    let mut buckets: Vec<Decimal> = Vec::new();
+    let mut current_bucket_minute: Option<i64> = None;
+
+    for tick in history.iter().chain(std::iter::once(current)) {
+        let minute = tick.ts.timestamp() / 60;
+        match current_bucket_minute {
+            None => {
+                buckets.push(tick.price);
+                current_bucket_minute = Some(minute);
+            }
+            Some(prev_minute) => {
+                if minute > prev_minute {
+                    let last_close = *buckets.last().unwrap_or(&tick.price);
+                    let gap_fill = std::cmp::min(minute - prev_minute - 1, 120);
+                    for _ in 0..gap_fill {
+                        buckets.push(last_close);
+                    }
+                    buckets.push(tick.price);
+                    current_bucket_minute = Some(minute);
+                } else if minute == prev_minute {
+                    if let Some(last) = buckets.last_mut() {
+                        *last = tick.price;
+                    }
+                }
+            }
+        }
+    }
+
+    buckets
+}
+
 fn calculate_rsi(prices: &[Decimal], period: usize) -> Option<Decimal> {
-    if prices.len() <= period {
+    if period == 0 || prices.len() <= period {
         return None;
     }
     
@@ -156,11 +207,19 @@ fn calculate_rsi(prices: &[Decimal], period: usize) -> Option<Decimal> {
     }
     
     if avg_loss == Decimal::ZERO {
-        return Some(Decimal::from(100)); // RSI = 100
+        if avg_gain == Decimal::ZERO {
+            return Some(Decimal::from(50)); // Flat market: neutral RSI
+        }
+        return Some(Decimal::from(100)); // All gains, no losses: RSI = 100
     }
     
-    let rs = avg_gain / avg_loss;
-    let rsi = Decimal::from(100) - (Decimal::from(100) / (Decimal::ONE + rs));
+    let rs = match avg_gain.checked_div(avg_loss) {
+        Some(val) => val,
+        None => return Some(Decimal::from(100)), // Overflows imply overwhelming gains
+    };
+    let denom = Decimal::ONE.checked_add(rs)?;
+    let term = Decimal::from(100).checked_div(denom)?;
+    let rsi = Decimal::from(100).checked_sub(term)?;
     Some(rsi)
 }
 
@@ -212,14 +271,31 @@ fn calculate_macd(prices: &[Decimal], fast_period: usize, slow_period: usize, si
     Some((current_macd, current_signal))
 }
 
+/// Quantitative technical analysis signal engine computing RSI and MACD crossovers.
+/// Evaluates momentum and mean-reversion over 1-minute bucketed candle closes.
+#[derive(Debug, Clone, Copy)]
 pub struct QuantSignalEngine {
+    /// RSI calculation lookback period in 1-minute bars (e.g. 14).
     pub rsi_period: usize,
+    /// Fast EMA period for MACD calculation in 1-minute bars (e.g. 12).
     pub macd_fast: usize,
+    /// Slow EMA period for MACD calculation in 1-minute bars (e.g. 26).
     pub macd_slow: usize,
+    /// Signal EMA smoothing period for MACD in 1-minute bars (e.g. 9).
     pub macd_signal: usize,
 }
 
 impl QuantSignalEngine {
+    /// Creates a new [`QuantSignalEngine`].
+    ///
+    /// # Arguments
+    /// * `rsi_period` — RSI calculation lookback period (number of 1-minute bars).
+    /// * `macd_fast` — Fast EMA period for MACD.
+    /// * `macd_slow` — Slow EMA period for MACD.
+    /// * `macd_signal` — Signal line EMA period for MACD.
+    ///
+    /// # Returns
+    /// An instantiated [`QuantSignalEngine`].
     pub fn new(rsi_period: usize, macd_fast: usize, macd_slow: usize, macd_signal: usize) -> Self {
         Self {
             rsi_period,
@@ -231,28 +307,12 @@ impl QuantSignalEngine {
 }
 
 impl SignalEngine for QuantSignalEngine {
-    fn evaluate(&self, window: &MarketWindow) -> Option<Signal> {
+    fn evaluate(&self, window: &MarketWindow<'_>) -> Option<Signal> {
         if window.history.is_empty() {
             return None;
         }
 
-        // To calculate meaningful indicators, we need bucketed prices (e.g., 1-minute close prices).
-        // Since we have ticks, let's build 1-minute buckets from the history.
-        let mut buckets: Vec<Decimal> = Vec::new();
-        let mut current_bucket_minute = -1;
-
-        for tick in window.history.iter().chain(std::iter::once(&window.current)) {
-            let minute = tick.ts.timestamp() / 60;
-            if minute != current_bucket_minute {
-                buckets.push(tick.price);
-                current_bucket_minute = minute;
-            } else {
-                // Update the close price of the current bucket
-                if let Some(last) = buckets.last_mut() {
-                    *last = tick.price;
-                }
-            }
-        }
+        let buckets = extract_minute_buckets(window.history, &window.current);
 
         // We need enough buckets to calculate MACD (slow_period + signal_period)
         let min_buckets = std::cmp::max(self.rsi_period, self.macd_slow + self.macd_signal);
@@ -298,29 +358,87 @@ impl SignalEngine for QuantSignalEngine {
     }
 }
 
+/// Pure helper mapping probability or discrete label to trade recommendation.
+///
+/// # Arguments
+/// * `prob_up` — Model output probability of upward price movement (class 1), if available.
+/// * `discrete_label` — Discrete class prediction label (1 for Buy, 0 for Sell), if probabilities are absent.
+///
+/// # Returns
+/// `Some(TradeRecommendation)` if confidence threshold is met or discrete label is unambiguous; otherwise `None`.
+pub fn classify_recommendation(
+    prob_up: Option<f32>,
+    discrete_label: Option<i64>,
+) -> Option<TradeRecommendation> {
+    match prob_up {
+        Some(p) => {
+            if p >= 0.60 {
+                Some(TradeRecommendation::Buy)
+            } else if p <= 0.40 {
+                Some(TradeRecommendation::Sell)
+            } else {
+                None // Neutral / Hold: confidence threshold not reached
+            }
+        }
+        None => match discrete_label {
+            Some(1) => Some(TradeRecommendation::Buy),
+            Some(0) => Some(TradeRecommendation::Sell),
+            _ => None,
+        },
+    }
+}
+
+/// Machine learning signal engine running in-memory ONNX Random Forest model inference.
+/// Computes features `[price, rsi, macd, macd_signal, macd_diff]` and maps class probabilities
+/// to trade recommendations using calibrated confidence thresholds.
 pub struct AiSignalEngine {
+    /// In-memory ONNX Runtime session protected by mutex for non-blocking multi-thread access.
     pub session: std::sync::Mutex<ort::session::Session>,
+    /// Path to the ONNX model file on disk.
     pub model_path: std::path::PathBuf,
-    pub last_modified: std::sync::Mutex<std::time::SystemTime>,
+    /// RSI lookback period in 1-minute bars.
     pub rsi_period: usize,
+    /// MACD fast EMA period in 1-minute bars.
     pub macd_fast: usize,
+    /// MACD slow EMA period in 1-minute bars.
     pub macd_slow: usize,
+    /// MACD signal EMA period in 1-minute bars.
     pub macd_signal: usize,
 }
 
 impl AiSignalEngine {
-    pub fn new(model_path: &std::path::Path, rsi_period: usize, macd_fast: usize, macd_slow: usize, macd_signal: usize) -> anyhow::Result<Self> {
-        let session = ort::session::Session::builder().map_err(|e| anyhow::anyhow!("builder error: {:?}", e))?
-            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3).map_err(|e| anyhow::anyhow!("opt error: {:?}", e))?
-            .commit_from_file(model_path).map_err(|e| anyhow::anyhow!("model load error: {:?}", e))?;
-            
-        let metadata = std::fs::metadata(model_path)?;
-        let last_modified = metadata.modified()?;
-            
+    /// Initializes an [`AiSignalEngine`] by loading and optimizing an ONNX model from disk.
+    ///
+    /// # Arguments
+    /// * `model_path` — Filesystem path to the exported `.onnx` model file.
+    /// * `rsi_period` — Lookback period for technical RSI feature computation (1-minute bars).
+    /// * `macd_fast` — Fast EMA period for technical MACD feature computation.
+    /// * `macd_slow` — Slow EMA period for technical MACD feature computation.
+    /// * `macd_signal` — Signal smoothing EMA period for technical MACD feature computation.
+    ///
+    /// # Returns
+    /// An initialized [`AiSignalEngine`] ready for in-memory inference.
+    ///
+    /// # Errors
+    /// Returns [`SignalError::SessionInit`] if ONNX session compilation or model loading fails.
+    /// Returns [`SignalError::Io`] if reading the model file from disk fails.
+    pub fn new(
+        model_path: &std::path::Path,
+        rsi_period: usize,
+        macd_fast: usize,
+        macd_slow: usize,
+        macd_signal: usize,
+    ) -> Result<Self, SignalError> {
+        let session = ort::session::Session::builder()
+            .map_err(|e| SignalError::SessionInit(format!("builder error: {e:?}")))?
+            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
+            .map_err(|e| SignalError::SessionInit(format!("opt error: {e:?}")))?
+            .commit_from_file(model_path)
+            .map_err(|e| SignalError::SessionInit(format!("model load error: {e:?}")))?;
+
         Ok(Self {
             session: std::sync::Mutex::new(session),
             model_path: model_path.to_path_buf(),
-            last_modified: std::sync::Mutex::new(last_modified),
             rsi_period,
             macd_fast,
             macd_slow,
@@ -330,53 +448,12 @@ impl AiSignalEngine {
 }
 
 impl SignalEngine for AiSignalEngine {
-    fn evaluate(&self, window: &MarketWindow) -> Option<Signal> {
-        // Hot-swapping check
-        if let Ok(metadata) = std::fs::metadata(&self.model_path) {
-            if let Ok(modified) = metadata.modified() {
-                let mut last = self.last_modified.lock().unwrap();
-                if modified > *last {
-                    tracing::info!("Model file updated! Hot-swapping AI Engine session...");
-                    let res: anyhow::Result<ort::session::Session> = (|| {
-                        let session = ort::session::Session::builder().map_err(|e| anyhow::anyhow!("builder error: {:?}", e))?
-                            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3).map_err(|e| anyhow::anyhow!("opt error: {:?}", e))?
-                            .commit_from_file(&self.model_path).map_err(|e| anyhow::anyhow!("load error: {:?}", e))?;
-                        Ok(session)
-                    })();
-                        
-                    match res {
-                        Ok(new_session) => {
-                            let mut session = self.session.lock().unwrap();
-                            *session = new_session;
-                            *last = modified;
-                            tracing::info!("Successfully hot-swapped new model.");
-                        },
-                        Err(e) => {
-                            tracing::error!("Failed to hot-swap model: {:?}", e);
-                        }
-                    }
-                }
-            }
-        }
-
+    fn evaluate(&self, window: &MarketWindow<'_>) -> Option<Signal> {
         if window.history.is_empty() {
             return None;
         }
 
-        let mut buckets: Vec<Decimal> = Vec::new();
-        let mut current_bucket_minute = -1;
-
-        for tick in window.history.iter().chain(std::iter::once(&window.current)) {
-            let minute = tick.ts.timestamp() / 60;
-            if minute != current_bucket_minute {
-                buckets.push(tick.price);
-                current_bucket_minute = minute;
-            } else {
-                if let Some(last) = buckets.last_mut() {
-                    *last = tick.price;
-                }
-            }
-        }
+        let buckets = extract_minute_buckets(window.history, &window.current);
 
         let min_buckets = std::cmp::max(self.rsi_period, self.macd_slow + self.macd_signal);
         if buckets.len() <= min_buckets {
@@ -387,44 +464,76 @@ impl SignalEngine for AiSignalEngine {
         let (macd, macd_signal) = calculate_macd(&buckets, self.macd_fast, self.macd_slow, self.macd_signal)?;
         let macd_diff = macd - macd_signal;
         
-        let price_f32 = window.current.price.try_into().unwrap_or(0.0f32);
-        let rsi_f32 = rsi.try_into().unwrap_or(0.0f32);
-        let macd_f32 = macd.try_into().unwrap_or(0.0f32);
-        let signal_f32 = macd_signal.try_into().unwrap_or(0.0f32);
-        let diff_f32 = macd_diff.try_into().unwrap_or(0.0f32);
+        let price_f32: f32 = window.current.price.try_into().ok()?;
+        let rsi_f32: f32 = rsi.try_into().ok()?;
+        let macd_f32: f32 = macd.try_into().ok()?;
+        let signal_f32: f32 = macd_signal.try_into().ok()?;
+        let diff_f32: f32 = macd_diff.try_into().ok()?;
 
         // Feature vector matches train.py: ['price', 'rsi', 'macd', 'macd_signal', 'macd_diff']
-        let input_array = Array2::from_shape_vec((1, 5), vec![price_f32, rsi_f32, macd_f32, signal_f32, diff_f32]).ok()?;
+        let input_array = match Array2::from_shape_vec((1, 5), vec![price_f32, rsi_f32, macd_f32, signal_f32, diff_f32]) {
+            Ok(arr) => arr,
+            Err(e) => {
+                tracing::error!("Failed to construct feature array: {:?}", e);
+                return None;
+            }
+        };
         
         // Convert to ort tensor.
-        let input_tensor = ort::value::Value::from_array(input_array).ok()?;
-        // Get input name
-        let mut session = self.session.lock().unwrap();
-        let input_name = session.inputs()[0].name().to_string();
-        
-        let inputs = ort::inputs![input_name => input_tensor];
-        let outputs = session.run(inputs).ok()?;
-        let output_value = &outputs[0];
-        
-        // RandomForest output is usually [batch_size, num_classes] or just [batch_size] for binary labels.
-        // skl2onnx outputs a sequence of labels (output 0) and probabilities (output 1).
-        // Let's grab the label tensor (output 0)
-        let label = match output_value.try_extract_tensor::<i64>() {
-            Ok(t) => {
-                let slice = t.1;
-                slice[0]
-            },
-            Err(_) => {
-                // Sometimes label is INT64 depending on scikit-learn
+        let input_tensor = match ort::value::Value::from_array(input_array) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::error!("Failed to convert feature array to ONNX tensor: {:?}", e);
                 return None;
             }
         };
 
-        let recommendation = if label == 1 {
-            Some(TradeRecommendation::Buy)
-        } else {
-            Some(TradeRecommendation::Sell)
+        let mut session = match self.session.lock() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!("Failed to acquire lock on ONNX session: {:?}", e);
+                return None;
+            }
         };
+
+        let input_name = match session.inputs().first() {
+            Some(i) => i.name().to_string(),
+            None => {
+                tracing::error!("ONNX model has no input tensors defined");
+                return None;
+            }
+        };
+        
+        let inputs = ort::inputs![input_name => input_tensor];
+        let outputs = match session.run(inputs) {
+            Ok(out) => out,
+            Err(e) => {
+                tracing::error!("ONNX model execution failed: {:?}", e);
+                return None;
+            }
+        };
+        
+        // Probability thresholding:
+        // Attempt to extract probability slice from outputs[1] if present.
+        let prob_up: Option<f32> = if outputs.len() > 1 {
+            outputs.get(1).and_then(|out| {
+                out.try_extract_tensor::<f32>().ok().and_then(|tensor| {
+                    tensor.1.get(1).copied()
+                })
+            })
+        } else {
+            None
+        };
+
+        let discrete_label = if prob_up.is_none() {
+            outputs.first().and_then(|output_value| {
+                output_value.try_extract_tensor::<i64>().ok().and_then(|t| t.1.first().copied())
+            })
+        } else {
+            None
+        };
+
+        let recommendation = classify_recommendation(prob_up, discrete_label);
 
         if let Some(rec) = recommendation {
             let first_tick = window.history.first()?;
@@ -448,10 +557,14 @@ impl SignalEngine for AiSignalEngine {
 mod tests {
     use bot_core::clock::Timestamp;
     use chrono::{TimeDelta, TimeZone, Utc};
+    use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use bot_core::market::{Pair, TradeRecommendation};
 
-    use crate::engine::{SignalEngine, TwapSignalEngine, QuantSignalEngine, calculate_rsi, calculate_macd};
+    use crate::engine::{
+        calculate_macd, calculate_rsi, extract_minute_buckets, QuantSignalEngine, SignalEngine,
+        TwapSignalEngine,
+    };
     use bot_core::market::{MarketWindow, PricePoint};
 
     #[test]
@@ -468,19 +581,50 @@ mod tests {
     }
 
     #[test]
+    fn test_calculate_rsi_flat_market_returns_50() {
+        let prices = vec![dec!(100); 20];
+        let rsi = calculate_rsi(&prices, 14).expect("RSI should compute for flat market");
+        assert_eq!(rsi, dec!(50));
+    }
+
+    #[test]
+    fn test_calculate_rsi_all_gains_returns_100() {
+        let prices: Vec<Decimal> = (0..20).map(|i| dec!(100) + Decimal::from(i)).collect();
+        let rsi = calculate_rsi(&prices, 14).expect("RSI should compute for all-gains market");
+        assert_eq!(rsi, dec!(100));
+    }
+
+    #[test]
+    fn test_calculate_rsi_all_losses_returns_0() {
+        let prices: Vec<Decimal> = (0..20).map(|i| dec!(200) - Decimal::from(i)).collect();
+        let rsi = calculate_rsi(&prices, 14).expect("RSI should compute for all-losses market");
+        assert_eq!(rsi, dec!(0));
+    }
+
+    #[test]
     fn test_calculate_macd() {
-        let prices: Vec<rust_decimal::Decimal> = (0..35).map(|i| dec!(100) + rust_decimal::Decimal::from(i)).collect();
+        let prices: Vec<Decimal> = (0..35).map(|i| dec!(100) + Decimal::from(i)).collect();
         let (macd, signal) = calculate_macd(&prices, 12, 26, 9).unwrap();
-        // Just checking it computes without panicking for an uptrend
         assert!(macd != dec!(0));
         assert!(signal != dec!(0));
+    }
+
+    #[test]
+    fn test_extract_minute_buckets_forward_filling() {
+        let p1 = point(dec!(100), 0, 0, 0); // min 0: 100
+        let p2 = point(dec!(102), 0, 0, 30); // min 0: 102
+        let p3 = point(dec!(105), 0, 3, 0); // min 3: 105 (gaps: min 1 and 2 filled with 102)
+        
+        let history = [p1, p2];
+        let buckets = extract_minute_buckets(&history, &p3);
+        assert_eq!(buckets, vec![dec!(102), dec!(102), dec!(102), dec!(105)]);
     }
 
     fn ts(hour: u32, min: u32, sec: u32) -> Timestamp {
         Timestamp::from_utc(Utc.with_ymd_and_hms(2024, 1, 1, hour, min, sec).unwrap())
     }
 
-    fn point(price: rust_decimal::Decimal, hour: u32, min: u32, sec: u32) -> PricePoint {
+    fn point(price: Decimal, hour: u32, min: u32, sec: u32) -> PricePoint {
         PricePoint {
             price,
             ts: ts(hour, min, sec),
@@ -488,13 +632,13 @@ mod tests {
     }
 
     fn engine(
-        threshold_pct: rust_decimal::Decimal,
+        threshold_pct: Decimal,
         max_window: TimeDelta,
     ) -> TwapSignalEngine {
         TwapSignalEngine::new(threshold_pct, max_window)
     }
 
-    fn window(current: PricePoint, history: Vec<PricePoint>) -> MarketWindow {
+    fn window<'a>(current: PricePoint, history: &'a [PricePoint]) -> MarketWindow<'a> {
         MarketWindow {
             pair: Pair::new("TEST/USD"),
             current,
@@ -506,7 +650,8 @@ mod tests {
     #[test]
     fn no_signal_on_calm_market() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = window(point(dec!(101), 0, 1, 0), vec![point(dec!(100), 0, 0, 0)]);
+        let hist = [point(dec!(100), 0, 0, 0)];
+        let snapshot = window(point(dec!(101), 0, 1, 0), &hist);
         assert!(e.evaluate(&snapshot).is_none());
     }
 
@@ -515,21 +660,23 @@ mod tests {
     #[test]
     fn signal_on_dislocation() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = window(point(dec!(105), 0, 1, 0), vec![point(dec!(100), 0, 0, 0)]);
+        let hist = [point(dec!(100), 0, 0, 0)];
+        let snapshot = window(point(dec!(105), 0, 1, 0), &hist);
         let signal = e.evaluate(&snapshot).expect("expected a signal to fire");
         assert_eq!(signal.magnitude_pct, dec!(5.0000));
         assert_eq!(signal.elapsed, TimeDelta::seconds(60));
-        assert_eq!(signal.recommendation, TradeRecommendation::Sell); // Spike means Sell
+        assert_eq!(signal.recommendation, TradeRecommendation::Sell);
     }
 
     /// Test 5b: a downward dislocation also fires, with negative magnitude.
     #[test]
     fn signal_on_downward_dislocation() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = window(point(dec!(95), 0, 1, 0), vec![point(dec!(100), 0, 0, 0)]);
+        let hist = [point(dec!(100), 0, 0, 0)];
+        let snapshot = window(point(dec!(95), 0, 1, 0), &hist);
         let signal = e.evaluate(&snapshot).expect("expected a signal to fire");
         assert_eq!(signal.magnitude_pct, dec!(-5.0000));
-        assert_eq!(signal.recommendation, TradeRecommendation::Buy); // Drop means Buy
+        assert_eq!(signal.recommendation, TradeRecommendation::Buy);
     }
 
     /// Test 6: deviation exactly equal to the threshold does not fire —
@@ -537,7 +684,8 @@ mod tests {
     #[test]
     fn threshold_boundary_equal_does_not_fire() {
         let e = engine(dec!(5), TimeDelta::seconds(120));
-        let snapshot = window(point(dec!(105), 0, 1, 0), vec![point(dec!(100), 0, 0, 0)]);
+        let hist = [point(dec!(100), 0, 0, 0)];
+        let snapshot = window(point(dec!(105), 0, 1, 0), &hist);
         assert!(e.evaluate(&snapshot).is_none());
     }
 
@@ -546,7 +694,8 @@ mod tests {
     #[test]
     fn threshold_boundary_just_over_fires() {
         let e = engine(dec!(5), TimeDelta::seconds(120));
-        let snapshot = window(point(dec!(105.01), 0, 1, 0), vec![point(dec!(100), 0, 0, 0)]);
+        let hist = [point(dec!(100), 0, 0, 0)];
+        let snapshot = window(point(dec!(105.01), 0, 1, 0), &hist);
         assert!(e.evaluate(&snapshot).is_some());
     }
 
@@ -555,7 +704,8 @@ mod tests {
     #[test]
     fn time_windowed_move_fires_within_window() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = window(point(dec!(103), 0, 1, 0), vec![point(dec!(100), 0, 0, 0)]);
+        let hist = [point(dec!(100), 0, 0, 0)];
+        let snapshot = window(point(dec!(103), 0, 1, 0), &hist);
         assert!(e.evaluate(&snapshot).is_some());
     }
 
@@ -564,7 +714,8 @@ mod tests {
     #[test]
     fn time_windowed_move_does_not_fire_outside_window() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = window(point(dec!(103), 0, 5, 0), vec![point(dec!(100), 0, 0, 0)]);
+        let hist = [point(dec!(100), 0, 0, 0)];
+        let snapshot = window(point(dec!(103), 0, 5, 0), &hist);
         assert!(e.evaluate(&snapshot).is_none());
     }
 
@@ -573,7 +724,8 @@ mod tests {
     #[test]
     fn window_boundary_equal_does_not_fire() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = window(point(dec!(103), 0, 2, 0), vec![point(dec!(100), 0, 0, 0)]);
+        let hist = [point(dec!(100), 0, 0, 0)];
+        let snapshot = window(point(dec!(103), 0, 2, 0), &hist);
         assert!(e.evaluate(&snapshot).is_none());
     }
 
@@ -581,7 +733,8 @@ mod tests {
     #[test]
     fn no_reference_yields_no_signal() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = window(point(dec!(103), 0, 0, 0), vec![]);
+        let hist = [];
+        let snapshot = window(point(dec!(103), 0, 0, 0), &hist);
         assert!(e.evaluate(&snapshot).is_none());
     }
 
@@ -590,7 +743,8 @@ mod tests {
     #[test]
     fn zero_baseline_reference_yields_no_signal() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = window(point(dec!(103), 0, 1, 0), vec![point(dec!(0), 0, 0, 0)]);
+        let hist = [point(dec!(0), 0, 0, 0)];
+        let snapshot = window(point(dec!(103), 0, 1, 0), &hist);
         assert!(e.evaluate(&snapshot).is_none());
     }
 
@@ -600,7 +754,8 @@ mod tests {
     #[test]
     fn negative_elapsed_does_not_fire() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = window(point(dec!(100), 0, 0, 0), vec![point(dec!(105), 0, 1, 0)]);
+        let hist = [point(dec!(105), 0, 1, 0)];
+        let snapshot = window(point(dec!(100), 0, 0, 0), &hist);
         assert!(e.evaluate(&snapshot).is_none());
     }
 
@@ -610,8 +765,15 @@ mod tests {
     #[test]
     fn zero_elapsed_fires_if_threshold_exceeded() {
         let e = engine(dec!(2), TimeDelta::seconds(120));
-        let snapshot = window(point(dec!(105), 0, 0, 0), vec![point(dec!(100), 0, 0, 0)]);
+        let hist = [point(dec!(100), 0, 0, 0)];
+        let snapshot = window(point(dec!(105), 0, 0, 0), &hist);
         let signal = e.evaluate(&snapshot).expect("expected a signal to fire");
         assert_eq!(signal.elapsed, TimeDelta::zero());
+    }
+
+    #[test]
+    fn test_calculate_rsi_period_zero_does_not_panic() {
+        let prices = vec![dec!(100), dec!(105)];
+        assert_eq!(calculate_rsi(&prices, 0), None);
     }
 }

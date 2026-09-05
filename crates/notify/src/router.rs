@@ -73,6 +73,14 @@ impl<C: Clock> NotificationRouter<C> {
         }
     }
 
+    /// Returns a reference to the injected [`Clock`].
+    ///
+    /// # Returns
+    /// A shared reference to the clock implementation `&C`.
+    pub fn clock(&self) -> &C {
+        &self.clock
+    }
+
     /// Routes `notification` to all matching channels, applying severity
     /// filtering and deduplication.
     ///
@@ -91,19 +99,19 @@ impl<C: Clock> NotificationRouter<C> {
         let key = notification.dedup_key();
         let now = self.clock.now();
 
-        // Read-only dedup check — release the lock before any `.await`.
-        {
-            let recent = self.recent.lock().unwrap(); // lock is panic-free: no other holder can panic here
+        // Atomically check and reserve the dedup slot under lock to prevent concurrent TOCTOU races.
+        // Lock is released before any `.await`.
+        let prev_sent = {
+            let mut recent = self.recent.lock().unwrap();
             if let Some(&last_sent) = recent.get(&key) {
                 let elapsed = now - last_sent;
-                // A negative elapsed (clock moved backward, e.g. NTP correction)
-                // is treated as within-window: a backward step is not a reason
-                // to re-deliver.
                 if elapsed < self.dedup_window {
                     return vec![];
                 }
             }
-        } // lock released here, before any .await
+            // Tentatively reserve the slot and capture prior timestamp (if any)
+            recent.insert(key.clone(), now)
+        }; // lock released here, before any .await
 
         let mut results = vec![];
         for route in &self.routes {
@@ -112,12 +120,19 @@ impl<C: Clock> NotificationRouter<C> {
             }
         }
 
-        // Commit the dedup timestamp only when at least one send succeeded.
-        // If every send failed, the key stays absent (or at its previous
-        // timestamp) so the next attempt is not suppressed.
-        if results.iter().any(|r| r.is_ok()) {
-            let mut recent = self.recent.lock().unwrap(); // lock is panic-free: no other holder can panic here
-            recent.insert(key, now);
+        // If every send failed (or there were no matching routes), restore the previous state
+        // so a transport outage does not suppress future retry attempts, while preserving
+        // historical timestamps if a prior notification had been successfully sent.
+        if results.is_empty() || results.iter().all(|r| r.is_err()) {
+            let mut recent = self.recent.lock().unwrap();
+            match prev_sent {
+                Some(prev) => {
+                    recent.insert(key, prev);
+                }
+                None => {
+                    recent.remove(&key);
+                }
+            }
         }
 
         results
@@ -454,5 +469,99 @@ mod tests {
             1,
             "backward clock must not cause re-delivery"
         );
+    }
+
+    #[tokio::test]
+    async fn multi_pair_signals_do_not_suppress_each_other() {
+        use bot_core::market::{Pair, TradeRecommendation};
+        use signal::engine::Signal;
+        use rust_decimal::Decimal;
+
+        let spy = SpyNotifier::new(Channel::Telegram);
+        let clock = TestClock::at(ts(100));
+        let routes = vec![Route {
+            notifier: Box::new(spy.clone()),
+            min_severity: Severity::Info,
+        }];
+        let router = NotificationRouter::new(routes, TimeDelta::seconds(60), clock.clone());
+
+        let signal_eth = Notification {
+            severity: Severity::Info,
+            kind: NotificationKind::Signal(Signal {
+                pair: Pair::new("WETH/USDC"),
+                price: Decimal::new(2000, 0),
+                magnitude_pct: Decimal::new(5, 0),
+                elapsed: TimeDelta::seconds(10),
+                recommendation: TradeRecommendation::Buy,
+            }),
+        };
+
+        let signal_btc = Notification {
+            severity: Severity::Info,
+            kind: NotificationKind::Signal(Signal {
+                pair: Pair::new("WBTC/USDC"),
+                price: Decimal::new(60000, 0),
+                magnitude_pct: Decimal::new(5, 0),
+                elapsed: TimeDelta::seconds(10),
+                recommendation: TradeRecommendation::Buy,
+            }),
+        };
+
+        router.route(&signal_eth).await;
+        assert_eq!(spy.calls().len(), 1, "ETH signal delivered");
+
+        // Simultaneous BTC signal must NOT be suppressed by ETH signal
+        router.route(&signal_btc).await;
+        assert_eq!(spy.calls().len(), 2, "BTC signal must not be suppressed by ETH signal");
+    }
+
+    #[tokio::test]
+    async fn test_failed_route_restores_previous_dedup_timestamp() {
+        struct FailingNotifier;
+        #[async_trait]
+        impl Notifier for FailingNotifier {
+            async fn send(&self, _msg: &Notification) -> Result<(), NotifyError> {
+                Err(NotifyError::Send("transport down".to_string()))
+            }
+        }
+
+        let spy = SpyNotifier::new(Channel::Telegram);
+        let clock = TestClock::at(ts(100));
+        let routes = vec![Route {
+            notifier: Box::new(spy.clone()),
+            min_severity: Severity::Info,
+        }];
+        let mut router = NotificationRouter::new(routes, TimeDelta::seconds(60), clock.clone());
+
+        let notif = Notification {
+            severity: Severity::Info,
+            kind: NotificationKind::System("test alert".to_string()),
+        };
+
+        // 1. Initial send succeeds at t = 100
+        let res = router.route(&notif).await;
+        assert_eq!(res.len(), 1);
+        assert!(res[0].is_ok());
+
+        // 2. Fast forward clock to t = 170 (> 60s dedup window)
+        clock.set(ts(170));
+
+        // Switch route to a failing notifier to simulate transport outage
+        router.routes = vec![Route {
+            notifier: Box::new(FailingNotifier),
+            min_severity: Severity::Info,
+        }];
+
+        // 3. Send fails at t = 170
+        let res2 = router.route(&notif).await;
+        assert_eq!(res2.len(), 1);
+        assert!(res2[0].is_err());
+
+        // The router should restore previous timestamp (t = 100).
+        // If we set clock to t = 130 (< 60s from t = 100), it should be suppressed
+        // instead of having its entire history erased.
+        clock.set(ts(130));
+        let res3 = router.route(&notif).await;
+        assert!(res3.is_empty(), "Notification must be deduped against historical t=100 timestamp");
     }
 }

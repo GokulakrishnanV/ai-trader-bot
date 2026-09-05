@@ -91,35 +91,74 @@ def export_onnx(model, num_features, output_path="model.onnx"):
     print(f"Exporting model to ONNX format at {output_path}...")
     initial_type = [('float_input', FloatTensorType([None, num_features]))]
     
-    # Use standard RandomForestClassifier conversion
-    onnx_model = convert_sklearn(model, initial_types=initial_type, target_opset=12)
+    # Use standard RandomForestClassifier conversion with zipmap=False so probabilities are exported as a float tensor
+    options = {type(model): {"zipmap": False}}
+    onnx_model = convert_sklearn(model, initial_types=initial_type, options=options, target_opset=12)
     
     with open(output_path, "wb") as f:
         f.write(onnx_model.SerializeToString())
     print("ONNX export complete.")
 
 def main():
-    archives_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "archives")
-    
-    raw_df = load_data(archives_dir)
+    import argparse
+    parser = argparse.ArgumentParser(description="Train AI trading model and export ONNX")
+    parser.add_argument("--data", help="Path to raw CSV or archives directory", default=None)
+    parser.add_argument("--output", help="Output path for model.onnx", default=None)
+    parser.add_argument("--allow-synthetic", action="store_true", help="Allow synthetic random-walk data augmentation if historical bars < 60", default=False)
+    args = parser.parse_args()
+
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    archives_dir = args.data if args.data and os.path.isdir(args.data) else os.path.join(project_root, "archives")
+    fallback_csv = args.data if args.data and os.path.isfile(args.data) else os.path.join(project_root, "test_data.csv")
+
+    raw_df = load_data(archives_dir, fallback_csv=fallback_csv)
     if raw_df.empty:
         print("Error: No data loaded.")
         return
         
     resampled_df = resample_to_1m_buckets(raw_df)
+    if len(resampled_df) < 60:
+        if not args.allow_synthetic:
+            print(f"Error: Only {len(resampled_df)} minute bars available (<60 required for MACD/RSI). Supply more historical data or use --allow-synthetic to enable test augmentation.")
+            return
+        print(f"Warning: Only {len(resampled_df)} minute bars available (<60 required for MACD/RSI). Augmenting dataset with synthetic random-walk bars from seed price...")
+        import numpy as np
+        np.random.seed(42)
+        base_price = float(raw_df['price'].iloc[0]) if not raw_df.empty else 2500.0
+        n_bars = 300
+        returns = np.random.normal(0.0001, 0.002, n_bars)
+        price_series = base_price * np.exp(np.cumsum(returns))
+        resampled_df = pd.DataFrame({
+            'datetime': pd.date_range(start='2024-01-01', periods=n_bars, freq='1min'),
+            'pair': 'WETH/USDC',
+            'price': price_series
+        })
+
     features_df = prepare_features(resampled_df)
     final_df = create_target(features_df, horizon_minutes=5)
     
-    model, num_features = train_model(final_df)
+    model_res = train_model(final_df)
+    if model_res is None:
+        print("Error: Model training returned None.")
+        return
+        
+    model, num_features = model_res
     
     if model is not None:
         # Save standard joblib model
-        joblib_path = "model.joblib"
+        joblib_path = os.path.join(project_root, "model.joblib")
         joblib.dump(model, joblib_path)
         print(f"Model saved to {joblib_path}")
         
         # Save ONNX model
-        export_onnx(model, num_features, "model.onnx")
+        onnx_path = args.output if args.output else os.path.join(project_root, "model.onnx")
+        export_onnx(model, num_features, onnx_path)
+
+        # Also mirror to data/model.onnx if data directory exists
+        data_dir = os.path.join(project_root, "data")
+        if os.path.isdir(data_dir):
+            data_onnx = os.path.join(data_dir, "model.onnx")
+            export_onnx(model, num_features, data_onnx)
 
 if __name__ == "__main__":
     main()

@@ -1,8 +1,10 @@
+use bot_core::clock::{Clock, SystemClock};
+use bot_core::market::TradeRecommendation;
 use rust_decimal::Decimal;
 use signal::engine::Signal;
-use sqlx::{SqlitePool, Row};
+use sqlx::{Row, SqlitePool};
+use std::str::FromStr;
 use thiserror::Error;
-use bot_core::market::TradeRecommendation;
 
 #[derive(Debug, Error)]
 pub enum ExecutionError {
@@ -10,36 +12,113 @@ pub enum ExecutionError {
     Database(#[from] sqlx::Error),
     #[error("Insufficient funds for pair {0}")]
     InsufficientFunds(String),
+    #[error("Decimal math overflow")]
+    MathOverflow,
+    #[error("Invalid risk parameter: {0}")]
+    InvalidRiskParameter(String),
+    #[error("Invalid non-positive signal price: {0}")]
+    InvalidPrice(Decimal),
+    #[error("Trading is frozen for pair {0}")]
+    TradingFrozen(String),
 }
 
-/// The Executor trait receives signals and attempts to execute them.
+/// The order execution trait seam. Receives evaluated trading signals and manages risk on tick updates.
 pub trait Executor: Send + Sync {
+    /// Executes an order based on the provided trading [`Signal`].
+    ///
+    /// # Arguments
+    /// * `signal` — The evaluated trading signal containing recommended action, target price, and pair.
+    ///
+    /// # Errors
+    /// * Returns [`ExecutionError::InsufficientFunds`] if the simulated balance is zero or inadequate to execute the order.
+    /// * Returns [`ExecutionError::MathOverflow`] if price or balance arithmetic overflows fixed-point representation.
+    /// * Returns [`ExecutionError::Database`] if SQLite balance or trade queries fail.
     async fn execute(&self, signal: &Signal) -> Result<(), ExecutionError>;
-    
-    /// Called on every new tick so the executor can manage risk (Stop-Loss / Drawdown)
-    async fn update_tick(&self, tick: &bot_core::market::Tick) -> Result<(), ExecutionError> {
+
+    /// Called on every new tick so the executor can manage real-time risk controls (Stop-Loss and Drawdown).
+    ///
+    /// # Arguments
+    /// * `tick` — The latest market tick with price in quote units (e.g. USDC per token).
+    async fn update_tick(&self, _tick: &bot_core::market::Tick) -> Result<(), ExecutionError> {
         Ok(())
     }
 }
 
-pub struct PaperTrader {
+/// Simulated order execution engine operating on SQLite paper balances with automated risk management.
+pub struct PaperTrader<C: Clock = SystemClock> {
     pool: SqlitePool,
     fee_pct: Decimal,
     stop_loss_pct: Decimal,
     max_drawdown_pct: Decimal,
+    clock: C,
 }
 
-impl PaperTrader {
-    /// Creates a new PaperTrader and initializes the database tables.
-    /// Uses an initial balance of 10,000 USDC and 0 WETH for testing.
-    pub async fn new(pool: SqlitePool, stop_loss_pct: Decimal, max_drawdown_pct: Decimal) -> Result<Self, ExecutionError> {
+impl PaperTrader<SystemClock> {
+    /// Creates a new [`PaperTrader`] with the default production [`SystemClock`].
+    ///
+    /// # Arguments
+    /// * `pool` — Connected SQLite pool.
+    /// * `stop_loss_pct` — Stop-loss threshold percentage (must be between 0.0 and 100.0, e.g. `2.0`).
+    /// * `max_drawdown_pct` — Maximum drawdown percentage from High Water Mark (must be between 0.0 and 100.0, e.g. `10.0`).
+    ///
+    /// # Returns
+    /// An initialized [`PaperTrader`] instance with [`SystemClock`].
+    ///
+    /// # Errors
+    /// * Returns [`ExecutionError::InvalidRiskParameter`] if `stop_loss_pct` or `max_drawdown_pct` is outside `(0.0, 100.0)`.
+    /// * Returns [`ExecutionError::Database`] if SQLite schema creation fails.
+    pub async fn new(
+        pool: SqlitePool,
+        stop_loss_pct: Decimal,
+        max_drawdown_pct: Decimal,
+    ) -> Result<Self, ExecutionError> {
+        Self::new_with_clock(pool, stop_loss_pct, max_drawdown_pct, SystemClock).await
+    }
+}
+
+impl<C: Clock> PaperTrader<C> {
+    /// Creates a new [`PaperTrader`] with an injected [`Clock`] implementation and initializes the database tables.
+    /// Uses an initial seed balance of 0 WETH (`base_balance`) and 10,000 USDC (`quote_balance`) for simulated trading.
+    ///
+    /// # Arguments
+    /// * `pool` — Connected SQLite pool.
+    /// * `stop_loss_pct` — Stop-loss threshold percentage (must be between 0.0 and 100.0, e.g. `2.0`).
+    /// * `max_drawdown_pct` — Maximum drawdown percentage from High Water Mark (must be between 0.0 and 100.0, e.g. `10.0`).
+    /// * `clock` — The clock implementation used for deterministic event timestamping.
+    ///
+    /// # Returns
+    /// An initialized [`PaperTrader`] instance.
+    ///
+    /// # Errors
+    /// * Returns [`ExecutionError::InvalidRiskParameter`] if `stop_loss_pct` or `max_drawdown_pct` is outside `(0.0, 100.0)`.
+    /// * Returns [`ExecutionError::Database`] if SQLite schema creation fails.
+    pub async fn new_with_clock(
+        pool: SqlitePool,
+        stop_loss_pct: Decimal,
+        max_drawdown_pct: Decimal,
+        clock: C,
+    ) -> Result<Self, ExecutionError> {
+        let zero = Decimal::ZERO;
+        let hundred = rust_decimal_macros::dec!(100.0);
+        if stop_loss_pct <= zero || stop_loss_pct >= hundred {
+            return Err(ExecutionError::InvalidRiskParameter(format!(
+                "stop_loss_pct must be between 0.0 and 100.0, got {}",
+                stop_loss_pct
+            )));
+        }
+        if max_drawdown_pct <= zero || max_drawdown_pct >= hundred {
+            return Err(ExecutionError::InvalidRiskParameter(format!(
+                "max_drawdown_pct must be between 0.0 and 100.0, got {}",
+                max_drawdown_pct
+            )));
+        }
         // Create tables
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS portfolio_balances (
                 pair TEXT PRIMARY KEY,
                 base_balance TEXT NOT NULL,
                 quote_balance TEXT NOT NULL
-            )"
+            )",
         )
         .execute(&pool)
         .await?;
@@ -52,20 +131,20 @@ impl PaperTrader {
                 price TEXT NOT NULL,
                 amount TEXT NOT NULL,
                 timestamp_secs INTEGER NOT NULL
-            )"
+            )",
         )
         .execute(&pool)
         .await?;
 
         // Seed initial balance if not exists for WETH/USDC
-        // base = USDC, quote = WETH
+        // Standard financial semantics: base = WETH (commodity), quote = USDC (cash settlement currency)
         sqlx::query(
             "INSERT OR IGNORE INTO portfolio_balances (pair, base_balance, quote_balance)
-             VALUES (?, ?, ?)"
+             VALUES (?, ?, ?)",
         )
         .bind("WETH/USDC")
-        .bind("10000.0") // 10k USDC
-        .bind("0.0") // 0 WETH
+        .bind("0.0") // 0.0 WETH (base asset)
+        .bind("10000.0") // 10,000.0 USDC (quote asset)
         .execute(&pool)
         .await?;
 
@@ -76,7 +155,7 @@ impl PaperTrader {
                 hwm TEXT NOT NULL,
                 entry_price TEXT,
                 frozen INTEGER NOT NULL
-            )"
+            )",
         )
         .execute(&pool)
         .await?;
@@ -84,7 +163,7 @@ impl PaperTrader {
         // Seed state
         sqlx::query(
             "INSERT OR IGNORE INTO portfolio_state (pair, hwm, frozen)
-             VALUES (?, ?, ?)"
+             VALUES (?, ?, ?)",
         )
         .bind("WETH/USDC")
         .bind("10000.0")
@@ -97,43 +176,90 @@ impl PaperTrader {
             fee_pct: rust_decimal_macros::dec!(0.003), // 0.3% simulated LP fee
             stop_loss_pct: stop_loss_pct / rust_decimal_macros::dec!(100.0), // convert 2.0 to 0.02
             max_drawdown_pct: max_drawdown_pct / rust_decimal_macros::dec!(100.0), // convert 10.0 to 0.10
+            clock,
         })
+    }
+
+    /// Ensures portfolio balance and state rows exist for `pair_str`,
+    /// dynamically seeding 0.0 base tokens and 10,000.0 quote currency if not already initialized.
+    ///
+    /// # Arguments
+    /// * `pair_str` — The trading pair identifier (e.g. `"WETH/USDC"` or `"WBTC/USDC"`).
+    ///
+    /// # Returns
+    /// `Ok(())` on successful initialization or if the pair already exists.
+    ///
+    /// # Errors
+    /// Returns [`ExecutionError::Database`] if the SQLite query fails.
+    pub async fn ensure_pair_initialized(&self, pair_str: &str) -> Result<(), ExecutionError> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO portfolio_balances (pair, base_balance, quote_balance)
+             VALUES (?, '0.0', '10000.0')",
+        )
+        .bind(pair_str)
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "INSERT OR IGNORE INTO portfolio_state (pair, hwm, frozen)
+             VALUES (?, '10000.0', 0)",
+        )
+        .bind(pair_str)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
     }
 }
 
-impl Executor for PaperTrader {
+impl<C: Clock> Executor for PaperTrader<C> {
     async fn update_tick(&self, tick: &bot_core::market::Tick) -> Result<(), ExecutionError> {
         let pair_str = tick.pair.0.clone();
 
+        // Guard against non-positive tick prices to prevent erroneous drawdown or math distortion
+        if tick.price <= Decimal::ZERO {
+            tracing::warn!("Ignoring non-positive tick price {} for {}", tick.price, pair_str);
+            return Ok(());
+        }
+
+        self.ensure_pair_initialized(&pair_str).await?;
+
+        let mut tx = self.pool.begin().await?;
+
         // 1. Fetch current balances
-        let balance_row = sqlx::query("SELECT base_balance, quote_balance FROM portfolio_balances WHERE pair = ?")
-            .bind(&pair_str)
-            .fetch_optional(&self.pool)
-            .await?;
-            
-        let balance_row = match balance_row {
-            Some(row) => row,
-            None => return Ok(()), // no balance initialized
-        };
+        let balance_row = sqlx::query(
+            "SELECT base_balance, quote_balance FROM portfolio_balances WHERE pair = ?",
+        )
+        .bind(&pair_str)
+        .fetch_one(&mut *tx)
+        .await?;
 
-        let base_balance_str: String = balance_row.get("base_balance");
-        let quote_balance_str: String = balance_row.get("quote_balance");
-        let base_balance: Decimal = base_balance_str.parse().unwrap_or(Decimal::ZERO);
-        let quote_balance: Decimal = quote_balance_str.parse().unwrap_or(Decimal::ZERO);
+        let base_balance: Decimal = Decimal::from_str(&base_balance_str).map_err(|e| {
+            ExecutionError::Database(sqlx::Error::Decode(Box::new(e)))
+        })?;
+        let quote_balance: Decimal = Decimal::from_str(&quote_balance_str).map_err(|e| {
+            ExecutionError::Database(sqlx::Error::Decode(Box::new(e)))
+        })?;
 
-        // Calculate total portfolio value in USDC
-        let current_value = base_balance + (quote_balance * tick.price);
+        // Calculate total portfolio equity in quote currency (USDC): quote_balance + (base_balance * price)
+        let base_val = base_balance
+            .checked_mul(tick.price)
+            .ok_or(ExecutionError::MathOverflow)?;
+        let current_value = quote_balance
+            .checked_add(base_val)
+            .ok_or(ExecutionError::MathOverflow)?;
 
         // 2. Fetch state
-        let state_row = sqlx::query("SELECT hwm, entry_price, frozen FROM portfolio_state WHERE pair = ?")
-            .bind(&pair_str)
-            .fetch_one(&self.pool)
-            .await?;
+        let state_row =
+            sqlx::query("SELECT hwm, entry_price, frozen FROM portfolio_state WHERE pair = ?")
+                .bind(&pair_str)
+                .fetch_one(&mut *tx)
+                .await?;
 
         let hwm_str: String = state_row.get("hwm");
         let entry_price_str: Option<String> = state_row.get("entry_price");
         let mut frozen: i64 = state_row.get("frozen");
-        
+
         let mut hwm: Decimal = hwm_str.parse().unwrap_or(Decimal::ZERO);
 
         if frozen == 1 {
@@ -144,58 +270,89 @@ impl Executor for PaperTrader {
         let mut should_stop_loss = false;
 
         // Check HWM & Drawdown
+        let drawdown_factor = Decimal::ONE - self.max_drawdown_pct;
+        let drawdown_threshold = hwm
+            .checked_mul(drawdown_factor)
+            .ok_or(ExecutionError::MathOverflow)?;
+
         if current_value > hwm {
             hwm = current_value;
             // Update HWM
             sqlx::query("UPDATE portfolio_state SET hwm = ? WHERE pair = ?")
                 .bind(hwm.to_string())
                 .bind(&pair_str)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
-        } else if current_value < hwm * (Decimal::ONE - self.max_drawdown_pct) {
-            tracing::error!("🚨 MAX DRAWDOWN EXCEEDED! Current: {}, HWM: {}. Freezing trading for {}.", current_value, hwm, pair_str);
+        } else if current_value < drawdown_threshold {
+            tracing::error!(
+                "🚨 MAX DRAWDOWN EXCEEDED! Current: {}, HWM: {}. Freezing trading for {}.",
+                current_value,
+                hwm,
+                pair_str
+            );
             should_freeze = true;
         }
 
-        // Check Stop Loss
-        if !should_freeze && quote_balance > Decimal::ZERO {
+        // Check Stop Loss on open base asset position
+        if !should_freeze && base_balance > Decimal::ZERO {
             if let Some(ep_str) = entry_price_str {
                 if let Ok(entry_price) = ep_str.parse::<Decimal>() {
-                    let sl_threshold = entry_price * (Decimal::ONE - self.stop_loss_pct);
-                    if tick.price < sl_threshold {
-                        tracing::warn!("🚨 STOP LOSS TRIGGERED! Price {} dropped below threshold {} (Entry: {}). Emergency Sell.", tick.price, sl_threshold, entry_price);
-                        should_stop_loss = true;
+                    let sl_factor = Decimal::ONE - self.stop_loss_pct;
+                    if let Some(sl_threshold) = entry_price.checked_mul(sl_factor) {
+                        if tick.price < sl_threshold {
+                            tracing::warn!(
+                                "🚨 STOP LOSS TRIGGERED! Price {} dropped below threshold {} (Entry: {}). Emergency Sell.",
+                                tick.price,
+                                sl_threshold,
+                                entry_price
+                            );
+                            should_stop_loss = true;
+                        }
                     }
                 }
             }
         }
 
         if should_freeze || should_stop_loss {
-            // Execute emergency SELL if holding quote
-            if quote_balance > Decimal::ZERO {
+            // Execute emergency SELL if holding base asset (WETH)
+            if base_balance > Decimal::ZERO {
                 let fee_multiplier = Decimal::ONE - self.fee_pct;
-                let usdc_to_receive = (quote_balance * tick.price) * fee_multiplier;
-                
-                let new_base = base_balance + usdc_to_receive;
-                let new_quote = Decimal::ZERO;
+                let base_val = base_balance
+                    .checked_mul(tick.price)
+                    .ok_or(ExecutionError::MathOverflow)?;
+                let usdc_to_receive = base_val
+                    .checked_mul(fee_multiplier)
+                    .ok_or(ExecutionError::MathOverflow)?;
 
-                sqlx::query("UPDATE portfolio_balances SET base_balance = ?, quote_balance = ? WHERE pair = ?")
-                    .bind(new_base.to_string())
-                    .bind(new_quote.to_string())
-                    .bind(&pair_str)
-                    .execute(&self.pool)
-                    .await?;
+                let new_base = Decimal::ZERO;
+                let new_quote = quote_balance
+                    .checked_add(usdc_to_receive)
+                    .ok_or(ExecutionError::MathOverflow)?;
 
-                let ts_secs = chrono::Utc::now().timestamp();
                 sqlx::query(
-                    "INSERT INTO paper_trades (pair, action, price, amount, timestamp_secs) VALUES (?, ?, ?, ?, ?)"
+                    "UPDATE portfolio_balances SET base_balance = ?, quote_balance = ? WHERE pair = ?",
+                )
+                .bind(new_base.to_string())
+                .bind(new_quote.to_string())
+                .bind(&pair_str)
+                .execute(&mut *tx)
+                .await?;
+
+                // Use the deterministic timestamp from the market tick
+                let ts_secs = tick.ts.timestamp();
+                sqlx::query(
+                    "INSERT INTO paper_trades (pair, action, price, amount, timestamp_secs) VALUES (?, ?, ?, ?, ?)",
                 )
                 .bind(&pair_str)
-                .bind(if should_freeze { "EMERGENCY_SELL_DRAWDOWN" } else { "EMERGENCY_SELL_STOPLOSS" })
+                .bind(if should_freeze {
+                    "EMERGENCY_SELL_DRAWDOWN"
+                } else {
+                    "EMERGENCY_SELL_STOPLOSS"
+                })
                 .bind(tick.price.to_string())
-                .bind(quote_balance.to_string())
+                .bind(base_balance.to_string())
                 .bind(ts_secs)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
             }
 
@@ -206,9 +363,11 @@ impl Executor for PaperTrader {
             sqlx::query("UPDATE portfolio_state SET frozen = ?, entry_price = NULL WHERE pair = ?")
                 .bind(frozen)
                 .bind(&pair_str)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
         }
+
+        tx.commit().await?;
 
         Ok(())
     }
@@ -216,57 +375,88 @@ impl Executor for PaperTrader {
     async fn execute(&self, signal: &Signal) -> Result<(), ExecutionError> {
         let pair_str = signal.pair.0.clone();
 
+        // Reject non-positive signal price to prevent divide-by-zero or negative balances
+        if signal.price <= Decimal::ZERO {
+            tracing::error!(
+                "Rejecting trade on pair {}: non-positive signal price {}",
+                pair_str,
+                signal.price
+            );
+            return Err(ExecutionError::InvalidPrice(signal.price));
+        }
+
+        self.ensure_pair_initialized(&pair_str).await?;
+
+        let mut tx = self.pool.begin().await?;
+
         // Check if frozen
         let state_row = sqlx::query("SELECT frozen FROM portfolio_state WHERE pair = ?")
             .bind(&pair_str)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
         let frozen: i64 = state_row.get("frozen");
         if frozen == 1 {
             tracing::warn!("Skipping execute: Trading is FROZEN for {}", pair_str);
-            return Ok(());
+            return Err(ExecutionError::TradingFrozen(pair_str));
         }
 
         // 1. Fetch current balances
-        let row = sqlx::query("SELECT base_balance, quote_balance FROM portfolio_balances WHERE pair = ?")
-            .bind(&pair_str)
-            .fetch_one(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT base_balance, quote_balance FROM portfolio_balances WHERE pair = ?",
+        )
+        .bind(&pair_str)
+        .fetch_one(&mut *tx)
+        .await?;
 
-        let base_balance_str: String = row.get("base_balance");
-        let quote_balance_str: String = row.get("quote_balance");
-
-        let mut base_balance: Decimal = base_balance_str.parse().unwrap_or(Decimal::ZERO);
-        let mut quote_balance: Decimal = quote_balance_str.parse().unwrap_or(Decimal::ZERO);
+        let mut base_balance: Decimal = Decimal::from_str(&base_balance_str).map_err(|e| {
+            ExecutionError::Database(sqlx::Error::Decode(Box::new(e)))
+        })?;
+        let mut quote_balance: Decimal = Decimal::from_str(&quote_balance_str).map_err(|e| {
+            ExecutionError::Database(sqlx::Error::Decode(Box::new(e)))
+        })?;
 
         let fee_multiplier = Decimal::ONE - self.fee_pct;
 
         let (action, amount_traded) = match signal.recommendation {
             TradeRecommendation::Buy => {
-                // Buy quote (WETH) using base (USDC)
-                if base_balance <= Decimal::ZERO {
-                    tracing::debug!("Skipping Buy: No USDC available for pair {}", pair_str);
-                    return Ok(());
+                // Buy base (WETH) using quote (USDC)
+                if quote_balance <= Decimal::ZERO {
+                    tracing::warn!("Rejecting Buy: No quote balance available for pair {}", pair_str);
+                    return Err(ExecutionError::InsufficientFunds(pair_str));
                 }
-                let usdc_to_spend = base_balance; // go all-in
-                let weth_to_receive = (usdc_to_spend / signal.price) * fee_multiplier;
+                let usdc_to_spend = quote_balance; // go all-in with cash
+                let base_ratio = usdc_to_spend
+                    .checked_div(signal.price)
+                    .ok_or(ExecutionError::MathOverflow)?;
+                let weth_to_receive = base_ratio
+                    .checked_mul(fee_multiplier)
+                    .ok_or(ExecutionError::MathOverflow)?;
 
-                base_balance = Decimal::ZERO;
-                quote_balance += weth_to_receive;
+                quote_balance = Decimal::ZERO;
+                base_balance = base_balance
+                    .checked_add(weth_to_receive)
+                    .ok_or(ExecutionError::MathOverflow)?;
 
                 ("BUY", weth_to_receive)
             }
             TradeRecommendation::Sell => {
-                // Sell quote (WETH) for base (USDC)
-                if quote_balance <= Decimal::ZERO {
-                    tracing::debug!("Skipping Sell: No WETH available for pair {}", pair_str);
-                    return Ok(());
+                // Sell base (WETH) for quote (USDC)
+                if base_balance <= Decimal::ZERO {
+                    tracing::warn!("Rejecting Sell: No base tokens available for pair {}", pair_str);
+                    return Err(ExecutionError::InsufficientFunds(pair_str));
                 }
-                let weth_to_spend = quote_balance; // go all-in
-                let usdc_to_receive = (weth_to_spend * signal.price) * fee_multiplier;
+                let weth_to_spend = base_balance; // go all-in with position
+                let quote_val = weth_to_spend
+                    .checked_mul(signal.price)
+                    .ok_or(ExecutionError::MathOverflow)?;
+                let usdc_to_receive = quote_val
+                    .checked_mul(fee_multiplier)
+                    .ok_or(ExecutionError::MathOverflow)?;
 
-                quote_balance = Decimal::ZERO;
-                base_balance += usdc_to_receive;
+                base_balance = Decimal::ZERO;
+                quote_balance = quote_balance
+                    .checked_add(usdc_to_receive)
+                    .ok_or(ExecutionError::MathOverflow)?;
 
                 ("SELL", weth_to_spend)
             }
@@ -277,28 +467,28 @@ impl Executor for PaperTrader {
         let quote_str = quote_balance.to_string();
 
         sqlx::query(
-            "UPDATE portfolio_balances SET base_balance = ?, quote_balance = ? WHERE pair = ?"
+            "UPDATE portfolio_balances SET base_balance = ?, quote_balance = ? WHERE pair = ?",
         )
         .bind(&base_str)
         .bind(&quote_str)
         .bind(&pair_str)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
-        // 3. Log trade
+        // 3. Log trade using injected Clock
         let price_str = signal.price.to_string();
         let amount_str = amount_traded.to_string();
-        let ts_secs = chrono::Utc::now().timestamp();
+        let ts_secs = self.clock.now().timestamp();
 
         sqlx::query(
-            "INSERT INTO paper_trades (pair, action, price, amount, timestamp_secs) VALUES (?, ?, ?, ?, ?)"
+            "INSERT INTO paper_trades (pair, action, price, amount, timestamp_secs) VALUES (?, ?, ?, ?, ?)",
         )
         .bind(&pair_str)
         .bind(action)
         .bind(&price_str)
         .bind(&amount_str)
         .bind(ts_secs)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         // 4. Update entry_price
@@ -310,8 +500,10 @@ impl Executor for PaperTrader {
         sqlx::query("UPDATE portfolio_state SET entry_price = ? WHERE pair = ?")
             .bind(entry_price_val)
             .bind(&pair_str)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+
+        tx.commit().await?;
 
         tracing::info!(
             "Executed {} on {} at price {}. New Balances -> Base: {}, Quote: {}",
@@ -326,12 +518,13 @@ impl Executor for PaperTrader {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bot_core::clock::Timestamp;
+    use bot_core::clock::{FakeClock, Timestamp};
     use bot_core::market::Pair;
-    use chrono::Utc;
+    use chrono::{TimeZone, Utc};
     use rust_decimal_macros::dec;
     use sqlx::sqlite::SqlitePoolOptions;
     use bot_core::market::TradeRecommendation;
@@ -348,7 +541,7 @@ mod tests {
         let drawdown = dec!(10.0); // 10%
         let trader = PaperTrader::new(pool.clone(), stop_loss, drawdown).await.unwrap();
 
-        // 1. Send a BUY signal at $2000
+        // 1. Send a BUY signal at $2000 (spends quote USDC to acquire base WETH)
         let pair = Pair("WETH/USDC".to_string());
         let buy_signal = Signal {
             magnitude_pct: dec!(-5.0),
@@ -367,6 +560,16 @@ mod tests {
         let entry: Option<String> = row.try_get("entry_price").unwrap_or(None);
         assert_eq!(entry.unwrap(), "2000.0");
 
+        // Check balances after BUY: quote is 0, base (WETH) > 0
+        let row_base = sqlx::query("SELECT base_balance, quote_balance FROM portfolio_balances WHERE pair = 'WETH/USDC'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let base_bal: String = row_base.try_get("base_balance").unwrap_or_default();
+        let quote_bal: String = row_base.try_get("quote_balance").unwrap_or_default();
+        assert_ne!(base_bal, "0");
+        assert_eq!(quote_bal, "0");
+
         // 2. Feed tick at $1980 (1% drop) -> shouldn't trigger SL
         let tick1 = bot_core::market::Tick {
             pair: pair.clone(),
@@ -375,9 +578,14 @@ mod tests {
         };
         trader.update_tick(&tick1).await.unwrap();
 
-        let row_base = sqlx::query("SELECT base_balance FROM portfolio_balances").fetch_one(&pool).await.unwrap();
-        let base: String = row_base.try_get("base_balance").unwrap_or("".to_string());
-        assert_eq!(base, "0"); // still holding WETH
+        let row_b1 = sqlx::query("SELECT base_balance, quote_balance FROM portfolio_balances WHERE pair = 'WETH/USDC'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let b1: String = row_b1.try_get("base_balance").unwrap_or_default();
+        let q1: String = row_b1.try_get("quote_balance").unwrap_or_default();
+        assert_ne!(b1, "0"); // still holding WETH
+        assert_eq!(q1, "0");
 
         // 3. Feed tick at $1950 (2.5% drop) -> triggers SL (threshold is 1960)
         let tick2 = bot_core::market::Tick {
@@ -387,17 +595,18 @@ mod tests {
         };
         trader.update_tick(&tick2).await.unwrap();
 
-        // Check balance - should be back in USDC
-        let row_base2 = sqlx::query("SELECT base_balance FROM portfolio_balances").fetch_one(&pool).await.unwrap();
-        let base2: String = row_base2.try_get("base_balance").unwrap_or("".to_string());
+        // Check balance - should be liquidated back into quote (USDC)
+        let row_b2 = sqlx::query("SELECT base_balance, quote_balance FROM portfolio_balances WHERE pair = 'WETH/USDC'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let b2: String = row_b2.try_get("base_balance").unwrap_or_default();
+        let q2: String = row_b2.try_get("quote_balance").unwrap_or_default();
         
-        let row_quote2 = sqlx::query("SELECT quote_balance FROM portfolio_balances").fetch_one(&pool).await.unwrap();
-        let quote2: String = row_quote2.try_get("quote_balance").unwrap_or("".to_string());
-        
-        assert_ne!(base2, "0");
-        assert_eq!(quote2, "0");
+        assert_eq!(b2, "0"); // base WETH liquidated to 0
+        assert_ne!(q2, "0"); // quote USDC cash recovered
 
-        // Check entry_price is null
+        // Check entry_price is reset to NULL
         let row = sqlx::query("SELECT entry_price FROM portfolio_state WHERE pair = 'WETH/USDC'")
             .fetch_one(&pool)
             .await
@@ -445,12 +654,221 @@ mod tests {
         let frozen: i64 = row.try_get("frozen").unwrap_or(0);
         assert_eq!(frozen, 1);
 
-        // Try to buy again - should be ignored
-        trader.execute(&buy_signal).await.unwrap();
+        // Try to buy again - must return TradingFrozen error
+        let res = trader.execute(&buy_signal).await;
+        assert!(
+            matches!(res, Err(ExecutionError::TradingFrozen(_))),
+            "Expected TradingFrozen error when account is frozen, got {:?}",
+            res
+        );
         
-        // Ensure quote is 0 (it liquidated)
-        let row_quote = sqlx::query("SELECT quote_balance FROM portfolio_balances").fetch_one(&pool).await.unwrap();
-        let quote: String = row_quote.try_get("quote_balance").unwrap_or("".to_string());
-        assert_eq!(quote, "0");
+        // Ensure base is 0 (it liquidated to quote)
+        let row_bal = sqlx::query("SELECT base_balance, quote_balance FROM portfolio_balances WHERE pair = 'WETH/USDC'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let base: String = row_bal.try_get("base_balance").unwrap_or_default();
+        let quote: String = row_bal.try_get("quote_balance").unwrap_or_default();
+        assert_eq!(base, "0");
+        assert_ne!(quote, "0");
+    }
+
+    #[tokio::test]
+    async fn test_paper_trader_with_fake_clock_timestamps() {
+        let pool = SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        let fixed_ts = Timestamp::from_utc(Utc.with_ymd_and_hms(2025, 6, 15, 12, 0, 0).unwrap());
+        let fake_clock = FakeClock::new(fixed_ts);
+
+        let stop_loss = dec!(2.0);
+        let drawdown = dec!(10.0);
+        let trader = PaperTrader::new_with_clock(pool.clone(), stop_loss, drawdown, fake_clock)
+            .await
+            .unwrap();
+
+        let pair = Pair("WETH/USDC".to_string());
+        let buy_signal = Signal {
+            magnitude_pct: dec!(-5.0),
+            recommendation: TradeRecommendation::Buy,
+            pair: pair.clone(),
+            price: dec!(2000.0),
+            elapsed: chrono::TimeDelta::try_seconds(1).unwrap(),
+        };
+        trader.execute(&buy_signal).await.unwrap();
+
+        let row = sqlx::query("SELECT timestamp_secs FROM paper_trades WHERE pair = 'WETH/USDC'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let logged_ts: i64 = row.try_get("timestamp_secs").unwrap();
+        assert_eq!(logged_ts, fixed_ts.timestamp());
+    }
+
+    #[tokio::test]
+    async fn test_paper_trader_rejects_non_positive_signal_price() {
+        let pool = SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        let trader = PaperTrader::new(pool.clone(), dec!(2.0), dec!(10.0))
+            .await
+            .unwrap();
+
+        let pair = Pair("WETH/USDC".to_string());
+        
+        // Signal with zero price
+        let zero_price_signal = Signal {
+            magnitude_pct: dec!(-5.0),
+            recommendation: TradeRecommendation::Buy,
+            pair: pair.clone(),
+            price: Decimal::ZERO,
+            elapsed: chrono::TimeDelta::try_seconds(1).unwrap(),
+        };
+        assert!(matches!(
+            trader.execute(&zero_price_signal).await,
+            Err(ExecutionError::InvalidPrice(_))
+        ));
+
+        // Signal with negative price
+        let neg_price_signal = Signal {
+            magnitude_pct: dec!(-5.0),
+            recommendation: TradeRecommendation::Buy,
+            pair: pair.clone(),
+            price: dec!(-100.0),
+            elapsed: chrono::TimeDelta::try_seconds(1).unwrap(),
+        };
+        assert!(matches!(
+            trader.execute(&neg_price_signal).await,
+            Err(ExecutionError::InvalidPrice(_))
+        ));
+
+        // Assert no trades were executed
+        let count_row = sqlx::query("SELECT COUNT(*) as count FROM paper_trades")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let count: i64 = count_row.try_get("count").unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn test_paper_trader_auto_initializes_dynamic_pair() {
+        let pool = SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        let trader = PaperTrader::new(pool.clone(), dec!(2.0), dec!(10.0))
+            .await
+            .unwrap();
+
+        // Non-default pair
+        let btc_pair = Pair("WBTC/USDC".to_string());
+        let tick = bot_core::market::Tick {
+            pair: btc_pair.clone(),
+            price: dec!(60000.0),
+            ts: Timestamp::from_utc(Utc::now()),
+        };
+
+        // update_tick should auto-initialize and succeed
+        assert!(trader.update_tick(&tick).await.is_ok());
+
+        let row = sqlx::query("SELECT base_balance, quote_balance FROM portfolio_balances WHERE pair = 'WBTC/USDC'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let base: String = row.try_get("base_balance").unwrap();
+        let quote: String = row.try_get("quote_balance").unwrap();
+        assert_eq!(base, "0.0");
+        assert_eq!(quote, "10000.0");
+    }
+
+    #[tokio::test]
+    async fn test_paper_trader_ignores_non_positive_tick_price() {
+        let pool = SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        let trader = PaperTrader::new(pool.clone(), dec!(2.0), dec!(10.0))
+            .await
+            .unwrap();
+
+        let pair = Pair("WETH/USDC".to_string());
+        let zero_tick = bot_core::market::Tick {
+            pair: pair.clone(),
+            price: Decimal::ZERO,
+            ts: Timestamp::from_utc(Utc::now()),
+        };
+        assert!(trader.update_tick(&zero_tick).await.is_ok());
+
+        let neg_tick = bot_core::market::Tick {
+            pair: pair.clone(),
+            price: dec!(-100.0),
+            ts: Timestamp::from_utc(Utc::now()),
+        };
+        assert!(trader.update_tick(&neg_tick).await.is_ok());
+
+        // Ensure state was not frozen by zero/negative price
+        let row = sqlx::query("SELECT frozen FROM portfolio_state WHERE pair = 'WETH/USDC'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let frozen: i64 = row.try_get("frozen").unwrap();
+        assert_eq!(frozen, 0);
+    }
+
+    #[tokio::test]
+    async fn test_paper_trader_rejects_insufficient_funds() {
+        let pool = SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        let trader = PaperTrader::new(pool.clone(), dec!(2.0), dec!(10.0))
+            .await
+            .unwrap();
+
+        let pair = Pair("WETH/USDC".to_string());
+        // Initial state: 0 WETH, 10000 USDC.
+        // Selling WETH when holding 0 WETH must return InsufficientFunds
+        let sell_signal = Signal {
+            magnitude_pct: dec!(5.0),
+            recommendation: TradeRecommendation::Sell,
+            pair: pair.clone(),
+            price: dec!(2000.0),
+            elapsed: chrono::TimeDelta::try_seconds(1).unwrap(),
+        };
+        let res = trader.execute(&sell_signal).await;
+        assert!(matches!(res, Err(ExecutionError::InsufficientFunds(_))));
+    }
+
+    #[tokio::test]
+    async fn test_paper_trader_rejects_invalid_risk_parameters() {
+        let pool = SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        // 0% stop loss
+        let res1 = PaperTrader::new(pool.clone(), Decimal::ZERO, dec!(10.0)).await;
+        assert!(matches!(res1, Err(ExecutionError::InvalidRiskParameter(_))));
+
+        // 150% stop loss
+        let res2 = PaperTrader::new(pool.clone(), dec!(150.0), dec!(10.0)).await;
+        assert!(matches!(res2, Err(ExecutionError::InvalidRiskParameter(_))));
+
+        // 0% max drawdown
+        let res3 = PaperTrader::new(pool.clone(), dec!(2.0), Decimal::ZERO).await;
+        assert!(matches!(res3, Err(ExecutionError::InvalidRiskParameter(_))));
+
+        // 100% max drawdown
+        let res4 = PaperTrader::new(pool.clone(), dec!(2.0), dec!(100.0)).await;
+        assert!(matches!(res4, Err(ExecutionError::InvalidRiskParameter(_))));
     }
 }
+

@@ -99,18 +99,21 @@ impl<C: HttpClient> Notifier for TelegramNotifier<C> {
             parse_mode: "Markdown".to_string(),
         };
 
-        let url = format!(
+        let url = secrecy::SecretString::new(format!(
             "https://api.telegram.org/bot{}/sendMessage",
             self.bot_token.expose_secret()
-        );
+        ));
         
         let json_value = serde_json::to_value(&payload)
             .map_err(|e| NotifyError::Send(e.to_string()))?;
 
         self.client
-            .post_json(&url, &json_value)
+            .post_json(url.expose_secret(), &json_value)
             .await
-            .map_err(NotifyError::Send)?;
+            .map_err(|e| {
+                let token = self.bot_token.expose_secret();
+                NotifyError::Send(e.replace(token, "[REDACTED]"))
+            })?;
 
         Ok(())
     }
@@ -190,5 +193,33 @@ mod tests {
         assert!(text.contains("60s"));
         assert!(text.contains("WETH/USDC"));
         assert!(text.contains("Sell"));
+    }
+
+    struct FailingHttpClient;
+
+    #[async_trait]
+    impl HttpClient for FailingHttpClient {
+        async fn post_json(&self, url: &str, _json_payload: &serde_json::Value) -> Result<String, String> {
+            Err(format!("Connection timeout connecting to {}", url))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_telegram_notifier_redacts_secret_in_error() {
+        let notifier = TelegramNotifier::new(
+            FailingHttpClient,
+            Secret::new("super-secret-token-12345".to_string()),
+            "chat-123".to_string(),
+        );
+
+        let msg = Notification {
+            severity: Severity::Info,
+            kind: NotificationKind::System("test alert".to_string()),
+        };
+
+        let err = notifier.send(&msg).await.unwrap_err();
+        let err_str = err.to_string();
+        assert!(!err_str.contains("super-secret-token-12345"), "Secret token leaked in error message!");
+        assert!(err_str.contains("[REDACTED]"), "Expected [REDACTED] in error message: {}", err_str);
     }
 }

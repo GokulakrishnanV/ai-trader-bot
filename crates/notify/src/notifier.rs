@@ -46,15 +46,19 @@ pub struct Notification {
 
 impl Notification {
     /// Returns the key used for deduplication: a `(Severity, String)` pair where
-    /// the string is the System message or a fixed `"signal"` tag for Signal events.
+    /// the string is formatted as `"system:{msg}"` for System events, or
+    /// `"signal:{pair}:{recommendation}"` for trading Signal events.
     ///
     /// Two notifications with the same dedup key are considered the same event for
     /// suppression purposes. Severity is part of the key so that an INFO and an
     /// ERROR about the same event are delivered independently.
+    ///
+    /// # Returns
+    /// A `(Severity, String)` tuple uniquely identifying the event type and context for deduplication.
     pub fn dedup_key(&self) -> (Severity, String) {
         let kind_tag = match &self.kind {
-            NotificationKind::Signal(_) => "signal".to_string(),
-            NotificationKind::System(msg) => msg.clone(),
+            NotificationKind::Signal(s) => format!("signal:{}:{:?}", s.pair.0, s.recommendation),
+            NotificationKind::System(msg) => format!("system:{}", msg),
         };
         (self.severity, kind_tag)
     }
@@ -68,6 +72,8 @@ pub enum Channel {
     Telegram,
     /// Email via SMTP.
     Email,
+    /// File log sink.
+    File,
 }
 
 /// Errors from attempting to deliver a [`Notification`].

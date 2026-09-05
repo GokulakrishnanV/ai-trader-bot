@@ -17,11 +17,25 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone)]
-struct UtcClock;
+struct HistoricalClock {
+    current: Arc<std::sync::Mutex<Timestamp>>,
+}
 
-impl Clock for UtcClock {
+impl HistoricalClock {
+    fn new(initial: Timestamp) -> Self {
+        Self {
+            current: Arc::new(std::sync::Mutex::new(initial)),
+        }
+    }
+
+    fn set(&self, ts: Timestamp) {
+        *self.current.lock().unwrap() = ts;
+    }
+}
+
+impl Clock for HistoricalClock {
     fn now(&self) -> Timestamp {
-        Timestamp::from_utc(Utc::now())
+        *self.current.lock().unwrap()
     }
 }
 
@@ -36,19 +50,18 @@ async fn main() -> Result<()> {
     let log_path = PathBuf::from("backtest.log");
     let _ = std::fs::remove_file(&log_path); // clear old log
     
-    let file_notifier_inst = FileLoggerNotifier::new(log_path.clone());
-    // We can't easily extract the counter from FileLoggerNotifier without changing its API.
-    // Let's just read the log file at the end to count signals.
+    // Setup Clock and Notifier
+    let clock = HistoricalClock::new(Timestamp::from_utc(Utc::now()));
+    let file_notifier_inst = FileLoggerNotifier::new_with_clock(log_path.clone(), clock.clone());
     let file_notifier = Box::new(file_notifier_inst);
     
-    // Setup Router with SystemClock
-    let clock = UtcClock;
-    let max_window = chrono::TimeDelta::try_minutes(5).unwrap();
+    // Setup Router with HistoricalClock
+    let dedup_window = chrono::TimeDelta::try_minutes(5).unwrap();
     let route = Route {
         notifier: file_notifier as Box<dyn Notifier>,
         min_severity: Severity::Info,
     };
-    let router = NotificationRouter::new(vec![route], max_window, clock);
+    let router = NotificationRouter::new(vec![route], dedup_window, clock.clone());
 
     // AI or Quant config
     let use_ai = std::env::args().any(|arg| arg == "--use-ai");
@@ -73,7 +86,13 @@ async fn main() -> Result<()> {
         
     let stop_loss_pct = Decimal::from_str("2.0").unwrap();
     let max_drawdown_pct = Decimal::from_str("10.0").unwrap();
-    let paper_trader = executor::paper::PaperTrader::new(executor_pool, stop_loss_pct, max_drawdown_pct).await?;
+    let paper_trader = executor::paper::PaperTrader::new_with_clock(
+        executor_pool,
+        stop_loss_pct,
+        max_drawdown_pct,
+        clock.clone(),
+    )
+    .await?;
 
     // Setup Observer
     let mut observer = Observer::new_with_db(engine, router, paper_trader, max_window, "sqlite::memory:").await?;
@@ -87,6 +106,7 @@ async fn main() -> Result<()> {
     while let Some(result) = stream.next().await {
         match result {
             Ok(tick) => {
+                clock.set(tick.ts);
                 observer.process_tick(tick).await;
                 tick_count += 1;
             }
@@ -96,6 +116,9 @@ async fn main() -> Result<()> {
             }
         }
     }
+
+    // Flush and drain all remaining ticks before completing backtest
+    observer.shutdown().await;
 
     let elapsed = start_time.elapsed();
     

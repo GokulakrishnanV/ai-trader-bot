@@ -2,16 +2,16 @@ use alloy::providers::ProviderBuilder;
 use alloy::primitives::Address;
 use anyhow::{Context, Result};
 use clap::Parser;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use std::collections::HashMap;
 use std::env;
 use std::str::FromStr;
 use tracing_subscriber::EnvFilter;
 use chrono::Utc;
 
-use bot_core::clock::{Clock, Timestamp};
+use bot_core::clock::{Clock, SystemClock, Timestamp};
 use bot_core::market::Pair;
-use datasource::evm::EvmMarketDataSource;
+use datasource::evm::{EvmMarketDataSource, PoolMetadata};
 use notify::notifier::{Severity, Notifier};
 use notify::router::{NotificationRouter, Route};
 use notify::telegram::{ReqwestClient, TelegramNotifier};
@@ -22,85 +22,7 @@ use secrets::store::{SecretKey, SecretStore};
 use signal::engine::{AiSignalEngine, QuantSignalEngine, SignalEngine};
 use archiver::archiver::DataArchiver;
 
-#[derive(Parser, Debug)]
-#[command(author, version, about = "The main daemon for the trading bot")]
-struct Args {
-    /// WebSocket URL for the EVM node
-    #[arg(long, env = "BOT_RPC_URL")]
-    rpc_url: String,
-
-    /// Path to the age-encrypted secrets file
-    #[arg(long, env = "BOT_SECRETS_FILE")]
-    secrets_file: String,
-
-    /// Telegram Chat ID to send alerts to
-    #[arg(long, env = "BOT_CHAT_ID")]
-    chat_id: String,
-
-    /// RSI Period
-    #[arg(long, env = "BOT_RSI_PERIOD", default_value = "14")]
-    rsi_period: usize,
-
-    /// MACD Fast Period
-    #[arg(long, env = "BOT_MACD_FAST", default_value = "12")]
-    macd_fast: usize,
-
-    /// MACD Slow Period
-    #[arg(long, env = "BOT_MACD_SLOW", default_value = "26")]
-    macd_slow: usize,
-
-    /// MACD Signal Period
-    #[arg(long, env = "BOT_MACD_SIGNAL", default_value = "9")]
-    macd_signal: usize,
-
-    /// The EVM pool contract address to watch
-    #[arg(long, env = "BOT_POOL_ADDRESS")]
-    pool_address: String,
-    /// The SQLite database URL
-    #[arg(long, env = "BOT_DB_URL", default_value = "sqlite://bot_trader.db")]
-    db_url: String,
-
-    /// Archiver check interval in seconds (default 24h = 86400)
-    #[arg(long, env = "BOT_ARCHIVE_INTERVAL_SECS", default_value = "86400")]
-    archive_interval_secs: u64,
-
-    /// Archiver cutoff in days (default 5 days)
-    #[arg(long, env = "BOT_ARCHIVE_CUTOFF_DAYS", default_value = "5")]
-    archive_cutoff_days: i64,
-
-    /// Archiver retention in days (default 30 days)
-    #[arg(long, env = "BOT_ARCHIVE_RETENTION_DAYS", default_value = "30")]
-    archive_retention_days: i64,
-
-    /// Archive directory path
-    #[arg(long, env = "BOT_ARCHIVE_DIR", default_value = "archives")]
-    archive_dir: String,
-
-    /// Stop loss percentage
-    #[arg(long, env = "BOT_STOP_LOSS_PCT", default_value = "2.0")]
-    stop_loss_pct: String,
-
-    /// Max drawdown percentage
-    #[arg(long, env = "BOT_MAX_DRAWDOWN_PCT", default_value = "10.0")]
-    max_drawdown_pct: String,
-
-    /// Whether to use the AI model for trading
-    #[arg(long, env = "BOT_USE_AI")]
-    use_ai: bool,
-
-    /// Path to the ONNX model file
-    #[arg(long, env = "BOT_MODEL_PATH", default_value = "model.onnx")]
-    model_path: String,
-}
-
-#[derive(Clone)]
-struct UtcClock;
-
-impl Clock for UtcClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_utc(Utc::now())
-    }
-}
+use config::BotConfig as Args;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -139,14 +61,14 @@ async fn main() -> Result<()> {
         min_severity: Severity::Info,
     };
     
-    let clock = UtcClock;
+    let clock = SystemClock;
     let router = NotificationRouter::new(
         vec![route], 
         chrono::TimeDelta::try_minutes(5).unwrap(),
         clock.clone()
     );
 
-    let pair = Pair("TOKEN0/TOKEN1".to_string());
+    let pair = Pair::new(&args.pair);
     
     let pool_address = Address::from_str(&args.pool_address)
         .context("Invalid pool address format")?;
@@ -171,16 +93,19 @@ async fn main() -> Result<()> {
         ))
     };
 
+    let connect_opts = args.db_url.parse::<sqlx::sqlite::SqliteConnectOptions>()
+        .context("Failed to parse db_url")?
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .busy_timeout(std::time::Duration::from_secs(5));
+
     let executor_pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(2)
-        .connect(&args.db_url)
+        .connect_with(connect_opts.clone())
         .await
         .context("Failed to connect to executor DB")?;
     
-    let stop_loss_pct = Decimal::from_str(&args.stop_loss_pct)
-        .context("Invalid stop_loss_pct")?;
-    let max_drawdown_pct = Decimal::from_str(&args.max_drawdown_pct)
-        .context("Invalid max_drawdown_pct")?;
+    let stop_loss_pct = args.stop_loss_pct;
+    let max_drawdown_pct = args.max_drawdown_pct;
         
     let paper_trader = executor::paper::PaperTrader::new(executor_pool, stop_loss_pct, max_drawdown_pct)
         .await
@@ -197,10 +122,10 @@ async fn main() -> Result<()> {
     tracing::info!("Initialization complete. Starting observer loop...");
     let pairs = vec![pair.clone()];
     
-    // Spawn archiver task
+    // Spawn archiver task with injected clock and cancellation channel
     let archiver_pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
-        .connect(&args.db_url)
+        .connect_with(connect_opts)
         .await
         .context("Failed to connect to archiver DB")?;
     let archiver = DataArchiver::new(archiver_pool, &args.archive_dir);
@@ -208,45 +133,73 @@ async fn main() -> Result<()> {
     let cutoff = args.archive_cutoff_days;
     let retention = args.archive_retention_days;
     
-    tokio::spawn(async move {
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let archiver_clock = clock.clone();
+
+    let archiver_handle = tokio::spawn(async move {
         tracing::info!("Archiver task started. Interval: {}s, Cutoff: {} days, Retention: {} days", interval, cutoff, retention);
         loop {
-            // Calculate cutoff timestamp (current time - cutoff days)
-            let cutoff_ts = chrono::Utc::now().timestamp() - (cutoff * 86400);
-            
-            if let Err(e) = archiver.archive_historical_data(cutoff_ts).await {
-                tracing::error!("Archiver failed to archive historical data: {}", e);
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    tracing::info!("Archiver task shutting down gracefully.");
+                    break;
+                }
+                _ = tokio::time::sleep(tokio::time::Duration::from_secs(interval)) => {
+                    let cutoff_ts = archiver_clock.now().timestamp() - (cutoff * 86400);
+                    
+                    if let Err(e) = archiver.archive_historical_data(cutoff_ts).await {
+                        tracing::error!("Archiver failed to archive historical data: {}", e);
+                    }
+                    
+                    if let Err(e) = archiver.prune_old_archives(retention) {
+                        tracing::error!("Archiver failed to prune old archives: {}", e);
+                    }
+                }
             }
-            
-            if let Err(e) = archiver.prune_old_archives(retention) {
-                tracing::error!("Archiver failed to prune old archives: {}", e);
-            }
-            
-            tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
         }
     });
 
-    loop {
-        tracing::info!("Connecting to WSS RPC...");
-        let ws = alloy::transports::ws::WsConnect::new(&args.rpc_url);
-        match ProviderBuilder::new().connect_ws(ws).await {
-            Ok(provider) => {
-                let mut pool_map = HashMap::new();
-                pool_map.insert(pair.clone(), pool_address);
-                let data_source = EvmMarketDataSource::new(provider, pool_map);
-                
-                tracing::info!("Starting observer stream...");
-                if let Err(e) = observer.run_stream(&data_source, &pairs).await {
-                    tracing::error!("Observer stream error: {:?}", e);
-                }
-                tracing::warn!("Observer stream ended. Reconnecting in 5 seconds...");
-            },
-            Err(e) => {
-                tracing::error!("Failed to connect to WSS RPC: {:?}", e);
-            }
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("Shutdown signal received (SIGINT). Shutting down botd gracefully...");
         }
-        tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+        _ = async {
+            loop {
+                tracing::info!("Connecting to WSS RPC...");
+                let ws = alloy::transports::ws::WsConnect::new(args.rpc_url.expose_secret());
+                match ProviderBuilder::new().connect_ws(ws).await {
+                    Ok(provider) => {
+                        let mut pool_map = HashMap::new();
+                        pool_map.insert(
+                            pair.clone(),
+                            PoolMetadata {
+                                address: pool_address,
+                                base_decimals: args.base_decimals,
+                                quote_decimals: args.quote_decimals,
+                                is_token0_base: args.is_token0_base,
+                            },
+                        );
+                        let data_source = EvmMarketDataSource::new_with_metadata(provider, pool_map, clock.clone());
+                        
+                        tracing::info!("Starting observer stream...");
+                        if let Err(e) = observer.run_stream(&data_source, &pairs).await {
+                            tracing::error!("Observer stream error: {:?}", e);
+                        }
+                        tracing::warn!("Observer stream ended. Reconnecting in 5 seconds...");
+                    },
+                    Err(e) => {
+                        tracing::error!("Failed to connect to WSS RPC: {:?}", e);
+                    }
+                }
+                tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+            }
+        } => {}
     }
 
+    let _ = shutdown_tx.send(true);
+    let _ = archiver_handle.await;
+    observer.shutdown().await;
+    tracing::info!("botd shutdown complete.");
     Ok(())
 }
+

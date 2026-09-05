@@ -66,15 +66,15 @@ pub struct PricePoint {
     pub ts: Timestamp,
 }
 
-/// A time-bound window of market observations.
+/// A time-bound window of market observations borrowing historical ticks without heap allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MarketWindow {
+pub struct MarketWindow<'a> {
     /// The trading pair this window is for.
     pub pair: Pair,
     /// The most recent price observation.
     pub current: PricePoint,
     /// Historical price observations within the time window, ordered chronologically.
-    pub history: Vec<PricePoint>,
+    pub history: &'a [PricePoint],
 }
 
 /// A recommendation for a trade execution.

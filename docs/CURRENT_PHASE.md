@@ -1,41 +1,57 @@
-# Current Phase — Phase 1: Read-Only Market Observer
+# Current Phase — Phase 6: Paper Trading & Risk Management / Phase 7: Quant Engine
 
-This file defines the **active phase** and its binding constraints. It is the one file that changes when the project advances a phase; the durable rules in `CLAUDE.md` do not. When a phase is finished, replace this file's contents with the next phase's scope and update the blueprint pointer below.
+This file defines the **active phase** and its binding constraints. It is the single source of truth that changes when the project advances a phase; the durable rules in `CLAUDE.md` do not.
 
-## Active phase
+## Active Phase
 
-**Phase 3 — Backtesting.**
-Detailed design: `docs/phase3-backtesting-blueprint.md`.
+**Phase 6 — Paper Trading & Risk Management (with Phase 7 Quant Signal Engine).**
+Detailed designs:
+- `docs/phase4-paper-trading-and-risk-blueprint.md`
+- `docs/phase7-quant-ai-engine-blueprint.md`
+- Historical: `docs/phase1-observer-blueprint.md`, `docs/phase2-signal-refinement-blueprint.md`, `docs/phase3-backtesting-blueprint.md`
 
-## Goal
+## Completed Phases
 
-Build a local backtesting harness that feeds historical market data through the exact same signal pipeline used by the live daemon, allowing for fast, risk-free threshold tuning.
+1. **Phase 1 — Observer & Alerting (COMPLETE)**: Ingests live DEX pool ticks, routes alerts to Telegram/SMTP/File, redacting secrets, zero real funds. Ran live in production for >1 week.
+2. **Phase 2 — Signal Refinement (COMPLETE)**: Introduced `MarketWindow`, TWAP calculation, and persistence buffer.
+3. **Phase 3 — Backtesting (COMPLETE)**: Replays historical CSV ticks through the exact signal pipeline with `HistoricalMarketDataSource` and event-driven logging.
 
-## In scope
+## In Scope (Active Phases)
 
-- Reading market/pool data through `MarketDataSource`.
-- Pure signal detection through `SignalEngine`.
-- Notifications through `Notifier` (Telegram, SMTP).
-- Secret loading + encryption at rest through `SecretStore` (`age`).
-- Structured logging, config loading, and the daemon loop.
+- **Market Ingestion**: EVM WebSocket log stream, CSV replay, exact integer/Decimal math (no `f64`).
+- **Signal Pipeline**:
+  - `TwapSignalEngine`: Mean-reversion deviations against time-weighted averages.
+  - `QuantSignalEngine`: Multi-indicator evaluation (RSI, MACD, MACD Signal).
+  - `AiSignalEngine`: Machine learning inference using ONNX models (`model.onnx`).
+- **Notification Router**: Multi-channel routing (Telegram, SMTP, File) with pair-aware deduplication and secret sanitization.
+- **Paper Execution Engine (`crates/executor`)**:
+  - Simulated portfolio balances (e.g. 10,000 USDC paper account).
+  - Trade tracking in SQLite (`portfolio_balances`, `paper_trades`).
+  - Simulated slippage and execution fees.
+- **Risk Management**:
+  - Hard Stop-Loss %: Automated emergency liquidation if a position drops below entry threshold.
+  - Max Drawdown %: Capital freezing if portfolio equity drops below High Water Mark.
+- **Persistence & Archiving**:
+  - Asynchronous streamed tick logging to SQLite via bounded channels (`mpsc`).
+  - Daily tick archiving and compression via `crates/archiver`.
 
-## Out of scope — do NOT build this phase
+## Out of Scope — Strict Safety Boundary
 
-If a task appears to require any of the following, it belongs to a later phase — **stop and ask** rather than implementing it:
+If a task appears to require any of the following, it belongs to Phase 5 (Production Mainnet Execution) — **stop and ask** rather than implementing it:
 
-- **No signing keys and no funds.** Phase 1 holds no private key for trading and moves no money.
-- No wallet signing, transaction construction, or transaction submission.
-- No order execution, swaps, transfers, or anything with an irreversible on-chain side effect.
-- No paper-trading P&L engine (that is Phase 4) and no backtester (Phase 3). Phase 1 only observes and alerts.
+- **NO signing keys and NO real funds.** Phase 6/7 holds zero private keys for moving real assets and never submits on-chain transactions.
+- **NO real wallet signing**, transaction construction with gas fees, or raw transaction broadcast.
+- **NO mainnet capital at risk.** All trades remain strictly simulated within SQLite paper portfolio tables.
 
-## Definition of done
+## Definition of Done
 
-The observer runs for days; ingests live L2 DEX data; logs every hotspot in structured JSON with secrets provably redacted; fires a configurable signal that reaches the human via Telegram and/or email with reasoning; all `core` / `signal` / `secrets` / `notify` units are green and reviewed; and no key or fund exists anywhere in the system.
+The bot runs continuously without crashing; handles multi-pair streams without buffer contamination; executes paper trades accurately with simulated risk management; logs structured events without leaking credentials; passes all unit tests; and operates with zero mainnet financial exposure.
 
-## Phase roadmap (orientation only — build only the active phase)
+## Phase Roadmap
 
-1. **Phase 1 — Observer (active):** watch, log, alert. No funds.
-2. **Phase 2 — Signal refinement:** richer dislocation rules, still alert-only.
-3. **Phase 3 — Backtesting:** replay historical data through the same trait pipeline.
-4. **Phase 4 — Paper trading:** run live, log hypothetical trades, no real money.
-5. **Phase 5 — Execution + key custody:** signing keys, spend caps, human approval. Maximum scrutiny — enforce limits with tool permissions / `PreToolUse` hooks, not just prose.
+1. **Phase 1 — Observer:** Watch, log, alert. No funds. *(Complete)*
+2. **Phase 2 — Signal Refinement:** TWAP, rolling windows, persistence. *(Complete)*
+3. **Phase 3 — Backtesting:** Historical replay through trait pipeline. *(Complete)*
+4. **Phase 4 & 6 — Paper Trading & Risk:** Simulated execution, stop-loss, max drawdown. *(Active)*
+5. **Phase 7 — Quant Signal Engine:** Technical indicators, ML/ONNX inference. *(Active)*
+6. **Phase 5 — Mainnet Execution & Custody:** Real signing keys, spend caps, human approval. *(Future)*

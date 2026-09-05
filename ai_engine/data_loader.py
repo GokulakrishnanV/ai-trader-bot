@@ -2,15 +2,27 @@ import os
 import glob
 import pandas as pd
 
-def load_data(archives_dir):
+def load_data(archives_dir, fallback_csv=None):
     """
     Finds all .csv.gz files in the archives directory and loads them into a single pandas DataFrame.
+    If no archive files are found, falls back to fallback_csv if provided and exists.
     """
     search_pattern = os.path.join(archives_dir, "*.csv.gz")
     file_list = glob.glob(search_pattern)
     
     if not file_list:
         print(f"No archive files found in {archives_dir}")
+        if fallback_csv and os.path.exists(fallback_csv):
+            print(f"Loading fallback dataset from {fallback_csv}...")
+            df = pd.read_csv(fallback_csv)
+            if 'pair' not in df.columns:
+                df['pair'] = 'WETH/USDC'
+            if 'timestamp_secs' not in df.columns and 'timestamp' in df.columns:
+                df['timestamp_secs'] = df['timestamp']
+            df['price'] = pd.to_numeric(df['price'], errors='coerce')
+            df['timestamp_secs'] = pd.to_numeric(df['timestamp_secs'], errors='coerce')
+            df = df.dropna().sort_values(by='timestamp_secs').drop_duplicates(subset=['pair', 'timestamp_secs'])
+            return df
         return pd.DataFrame()
         
     print(f"Found {len(file_list)} archive files. Loading data...")

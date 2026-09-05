@@ -6,6 +6,7 @@
 .env.*
 !.env.example
 temp.txt
+pass_hint.txt
 cache/
 
 #Mac OS

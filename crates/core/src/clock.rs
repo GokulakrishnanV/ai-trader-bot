@@ -41,8 +41,19 @@ impl Timestamp {
     }
 
     /// Returns the number of non-leap seconds since January 1, 1970 00:00:00 UTC.
+    ///
+    /// # Returns
+    /// Total seconds since Unix epoch as an `i64`.
     pub fn timestamp(&self) -> i64 {
         self.0.timestamp()
+    }
+
+    /// Formats the UTC timestamp using RFC 3339 format (e.g. `2025-01-01T00:00:00+00:00`).
+    ///
+    /// # Returns
+    /// An RFC 3339 formatted [`String`] representing the UTC instant.
+    pub fn to_rfc3339(&self) -> String {
+        self.0.to_rfc3339()
     }
 }
 
@@ -83,6 +94,7 @@ pub trait Clock: Send + Sync {
 /// as a dev-dependency in their own tests — including future backtesting and
 /// replay harnesses, which may advance it by large or adversarial durations.
 /// [`FakeClock::advance`] therefore returns a [`Result`] rather than panicking.
+#[derive(Debug, Clone, Copy)]
 pub struct FakeClock {
     current: Timestamp,
 }
@@ -119,6 +131,16 @@ impl FakeClock {
 impl Clock for FakeClock {
     fn now(&self) -> Timestamp {
         self.current
+    }
+}
+
+/// Production [`Clock`] backed by the host's UTC wall clock.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_utc(Utc::now())
     }
 }
 
