@@ -27,6 +27,13 @@ cargo build --release -p backtester
 
 Fired signals are written one per line to `--signals-log` (default `backtest_signals.log`).
 
+## Long history and tuning
+
+- `scripts/fetch_binance_klines.sh ETHUSDC 2025-09 2026-08` downloads verified Binance 1-minute candles into `data/history/binance/`; replay them with `--klines data/history/binance`.
+- `scripts/tune_quant.sh` sweeps Quant settings on a training window only and writes `data/history/tune_train.csv`. Pick from that table with a rule fixed in advance, then judge the chosen setting once on a later window (`--from`/`--to`).
+- `--export-features <csv>` writes AI training rows; see `ai_engine/train.py`.
+- Findings so far: `docs/research/2026-09-quant-and-ai-evaluation.md`.
+
 ## Reading the report
 
 - **Net profit/loss vs Buy & hold.** A strategy is only worth running if it beats doing nothing clever. Losing less than buy & hold in a falling market is not a profit.
