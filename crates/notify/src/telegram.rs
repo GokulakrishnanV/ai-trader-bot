@@ -170,6 +170,7 @@ mod tests {
             reason: SignalReason::Momentum {
                 rsi: Decimal::new(741, 1),
                 macd_histogram: Decimal::new(-51, 2),
+                rsi_threshold: 70,
             },
         };
 

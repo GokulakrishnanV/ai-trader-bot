@@ -16,6 +16,8 @@ pub enum SignalError {
     SessionInit(String),
     #[error("I/O error loading model: {0}")]
     Io(#[from] std::io::Error),
+    #[error("Invalid engine parameter: {0}")]
+    InvalidParameter(String),
 }
 
 /// A fired trading signal. Carries data, not a pre-formatted message —
@@ -48,13 +50,16 @@ pub enum SignalReason {
         span: TimeDelta,
     },
     /// [`QuantSignalEngine`]: RSI extreme confirmed by MACD momentum, on the
-    /// 1-minute bar that just closed.
+    /// bar that just closed.
     Momentum {
         /// RSI of 1-minute closes, dimensionless in `[0, 100]`.
         rsi: Decimal,
         /// MACD line minus its signal line, in quote-per-base price units;
         /// positive = upward momentum.
         macd_histogram: Decimal,
+        /// The RSI band that was crossed: the oversold level for a Buy, the
+        /// overbought level for a Sell.
+        rsi_threshold: u32,
     },
     /// [`AiSignalEngine`]: the model's forecast on the bar that just closed.
     Model {
@@ -167,42 +172,52 @@ impl SignalEngine for TwapSignalEngine {
 
 // --- Quant Engine Math ---
 
-/// Extracts 1-minute close price buckets from history and current price points,
-/// forward-filling any missing minutes with the previous bucket's closing price.
-/// Gap filling is capped at 120 minutes to prevent unbounded memory allocation.
-pub fn extract_minute_buckets(history: &[PricePoint], current: &PricePoint) -> Vec<Decimal> {
-    let mut buckets: Vec<Decimal> = Vec::new();
-    let mut current_bucket_minute: Option<i64> = None;
+/// Most empty bars forward-filled across one gap, bounding allocation when the feed stalls.
+const MAX_GAP_FILL_BARS: i64 = 120;
 
+/// Groups ticks into fixed-length bars and returns each bar's close,
+/// forward-filling empty bars with the previous close (at most
+/// [`MAX_GAP_FILL_BARS`] per gap).
+///
+/// # Arguments
+/// * `history`, `current` — ticks in chronological order; `current` is newest.
+/// * `bar_secs` — bar length in seconds (e.g. `60` for 1-minute bars); must be positive.
+///   Bars align to the Unix epoch, so 60-minute bars are clock hours in UTC.
+///
+/// # Returns
+/// Closing prices (quote-per-base), oldest first; the last may still be forming.
+pub fn extract_bar_closes(history: &[PricePoint], current: &PricePoint, bar_secs: i64) -> Vec<Decimal> {
+    let mut closes: Vec<Decimal> = Vec::new();
+    let mut open_bar: Option<i64> = None;
     for tick in history.iter().chain(std::iter::once(current)) {
-        let minute = tick.ts.timestamp() / 60;
-        match current_bucket_minute {
-            None => {
-                buckets.push(tick.price);
-                current_bucket_minute = Some(minute);
+        let bar = tick.ts.timestamp().div_euclid(bar_secs);
+        match open_bar {
+            Some(prev) if bar == prev => {
+                if let Some(last) = closes.last_mut() {
+                    *last = tick.price;
+                }
             }
-            Some(prev_minute) => {
-                if minute > prev_minute {
-                    let last_close = *buckets.last().unwrap_or(&tick.price);
-                    let gap_fill = std::cmp::min(minute - prev_minute - 1, 120);
-                    for _ in 0..gap_fill {
-                        buckets.push(last_close);
-                    }
-                    buckets.push(tick.price);
-                    current_bucket_minute = Some(minute);
-                } else if minute == prev_minute
-                    && let Some(last) = buckets.last_mut() {
-                        *last = tick.price;
-                    }
+            Some(prev) if bar > prev => {
+                let last_close = *closes.last().unwrap_or(&tick.price);
+                for _ in 0..(bar - prev - 1).min(MAX_GAP_FILL_BARS) {
+                    closes.push(last_close);
+                }
+                closes.push(tick.price);
+                open_bar = Some(bar);
+            }
+            // Out-of-order tick from an earlier bar: it cannot change a closed bar.
+            Some(_) => {}
+            None => {
+                closes.push(tick.price);
+                open_bar = Some(bar);
             }
         }
     }
-
-    buckets
+    closes
 }
 
-/// Returns the closes of every completed 1-minute bar, but only on the tick
-/// that opens a new bar; `None` while the current bar is still forming.
+/// Returns the closes of every completed bar, but only on the tick that opens
+/// a new bar; `None` while the current bar is still forming.
 ///
 /// Indicators are evaluated on closed bars only: a forming bar's close changes
 /// with every tick, so a rule evaluated mid-bar flickers on and off and fires
@@ -211,17 +226,18 @@ pub fn extract_minute_buckets(history: &[PricePoint], current: &PricePoint) -> V
 /// # Arguments
 /// * `history` — prior ticks in chronological order.
 /// * `current` — the newest tick.
+/// * `bar_secs` — bar length in seconds; must be positive.
 ///
 /// # Returns
 /// Closing prices (quote-per-base) of the closed bars, oldest first, with
-/// missing minutes forward-filled as in [`extract_minute_buckets`].
-pub fn closed_bars_at_bar_open(history: &[PricePoint], current: &PricePoint) -> Option<Vec<Decimal>> {
+/// empty bars forward-filled as in [`extract_bar_closes`].
+pub fn closed_bars_at_bar_open(history: &[PricePoint], current: &PricePoint, bar_secs: i64) -> Option<Vec<Decimal>> {
     let last = history.last()?;
-    if current.ts.timestamp() / 60 <= last.ts.timestamp() / 60 {
+    if current.ts.timestamp().div_euclid(bar_secs) <= last.ts.timestamp().div_euclid(bar_secs) {
         return None;
     }
-    let mut closes = extract_minute_buckets(history, current);
-    // The final bucket is the bar `current` just opened; it has not closed yet.
+    let mut closes = extract_bar_closes(history, current, bar_secs);
+    // The final bar is the one `current` just opened; it has not closed yet.
     closes.pop();
     Some(closes)
 }
@@ -350,50 +366,99 @@ fn calculate_macd(prices: &[Decimal], fast_period: usize, slow_period: usize, si
     Some((current_macd, current_signal))
 }
 
-/// Quantitative technical analysis signal engine computing RSI and MACD crossovers.
-/// Evaluates momentum and mean-reversion over 1-minute bucketed candle closes.
+/// Quantitative technical analysis signal engine computing RSI and MACD crossovers
+/// on closed bars of a configurable length (1 minute by default).
 #[derive(Debug, Clone, Copy)]
 pub struct QuantSignalEngine {
-    /// RSI calculation lookback period in 1-minute bars (e.g. 14).
+    /// RSI lookback period, in bars (e.g. 14).
     pub rsi_period: usize,
-    /// Fast EMA period for MACD calculation in 1-minute bars (e.g. 12).
+    /// Fast EMA period for MACD, in bars (e.g. 12).
     pub macd_fast: usize,
-    /// Slow EMA period for MACD calculation in 1-minute bars (e.g. 26).
+    /// Slow EMA period for MACD, in bars (e.g. 26).
     pub macd_slow: usize,
-    /// Signal EMA smoothing period for MACD in 1-minute bars (e.g. 9).
+    /// Signal-line EMA period for MACD, in bars (e.g. 9).
     pub macd_signal: usize,
+    /// Bar length in seconds; a positive whole number of minutes.
+    pub bar_secs: i64,
+    /// Buy only when RSI is below this level (`0..100`).
+    pub rsi_oversold: u32,
+    /// Sell only when RSI is above this level (`0..=100`, above `rsi_oversold`).
+    pub rsi_overbought: u32,
 }
 
+/// Wilder's standard oversold RSI level, the default Buy band.
+pub const DEFAULT_RSI_OVERSOLD: u32 = 30;
+/// Wilder's standard overbought RSI level, the default Sell band.
+pub const DEFAULT_RSI_OVERBOUGHT: u32 = 70;
+
 impl QuantSignalEngine {
-    /// Creates a new [`QuantSignalEngine`].
+    /// Creates an engine on 1-minute bars with the standard 30/70 RSI bands.
     ///
     /// # Arguments
-    /// * `rsi_period` — RSI calculation lookback period (number of 1-minute bars).
-    /// * `macd_fast` — Fast EMA period for MACD.
-    /// * `macd_slow` — Slow EMA period for MACD.
-    /// * `macd_signal` — Signal line EMA period for MACD.
-    ///
-    /// # Returns
-    /// An instantiated [`QuantSignalEngine`].
+    /// * `rsi_period` — RSI lookback, in bars.
+    /// * `macd_fast`, `macd_slow`, `macd_signal` — MACD EMA periods, in bars.
     pub fn new(rsi_period: usize, macd_fast: usize, macd_slow: usize, macd_signal: usize) -> Self {
         Self {
             rsi_period,
             macd_fast,
             macd_slow,
             macd_signal,
+            bar_secs: 60,
+            rsi_oversold: DEFAULT_RSI_OVERSOLD,
+            rsi_overbought: DEFAULT_RSI_OVERBOUGHT,
         }
+    }
+
+    /// Evaluates on bars of length `bar` instead of 1 minute. Longer bars
+    /// filter noise and trade less often, which matters when each trade costs fees.
+    ///
+    /// # Errors
+    /// [`SignalError::InvalidParameter`] unless `bar` is a positive whole number of minutes.
+    pub fn with_bar(mut self, bar: TimeDelta) -> Result<Self, SignalError> {
+        let secs = bar.num_seconds();
+        if secs <= 0 || secs % 60 != 0 {
+            return Err(SignalError::InvalidParameter(format!(
+                "bar must be a positive whole number of minutes, got {secs}s"
+            )));
+        }
+        self.bar_secs = secs;
+        Ok(self)
+    }
+
+    /// Replaces the 30/70 RSI bands.
+    ///
+    /// # Arguments
+    /// * `oversold` — Buy only below this RSI; `overbought` — Sell only above it.
+    ///
+    /// # Errors
+    /// [`SignalError::InvalidParameter`] unless `oversold < overbought <= 100`.
+    pub fn with_rsi_bands(mut self, oversold: u32, overbought: u32) -> Result<Self, SignalError> {
+        if oversold >= overbought || overbought > 100 {
+            return Err(SignalError::InvalidParameter(format!(
+                "RSI bands must satisfy oversold < overbought <= 100, got {oversold}/{overbought}"
+            )));
+        }
+        self.rsi_oversold = oversold;
+        self.rsi_overbought = overbought;
+        Ok(self)
+    }
+
+    /// How much tick history the caller's window must hold for this engine to
+    /// ever fire: the indicator warm-up bars, plus the previous bar for the
+    /// transition check, plus the bar still forming.
+    ///
+    /// # Returns
+    /// A duration (whole bars × bar length).
+    pub fn required_history(&self) -> TimeDelta {
+        let warmup = std::cmp::max(self.rsi_period, self.macd_slow + self.macd_signal);
+        TimeDelta::seconds((warmup as i64 + 2) * self.bar_secs)
     }
 }
 
-/// RSI at or below this level marks an oversold market (Wilder's standard band).
-pub const RSI_OVERSOLD: u32 = 30;
-/// RSI at or above this level marks an overbought market (Wilder's standard band).
-pub const RSI_OVERBOUGHT: u32 = 70;
-
 impl QuantSignalEngine {
-    /// The strategy rule on closed bars: Buy when oversold (RSI < 30) with
-    /// upward MACD momentum (histogram > 0); Sell when overbought (RSI > 70)
-    /// with downward momentum (histogram < 0).
+    /// The strategy rule on closed bars: Buy when oversold (RSI below
+    /// `rsi_oversold`) with upward MACD momentum (histogram > 0); Sell when
+    /// overbought (RSI above `rsi_overbought`) with downward momentum (histogram < 0).
     ///
     /// # Returns
     /// The recommendation and its evidence, or `None` if neither setup holds
@@ -407,22 +472,23 @@ impl QuantSignalEngine {
         let (macd, macd_signal) = calculate_macd(closes, self.macd_fast, self.macd_slow, self.macd_signal)?;
         let macd_histogram = macd - macd_signal;
 
-        let recommendation = if rsi < Decimal::from(RSI_OVERSOLD) && macd_histogram > Decimal::ZERO {
-            TradeRecommendation::Buy
-        } else if rsi > Decimal::from(RSI_OVERBOUGHT) && macd_histogram < Decimal::ZERO {
-            TradeRecommendation::Sell
-        } else {
-            return None;
-        };
-        Some((recommendation, SignalReason::Momentum { rsi, macd_histogram }))
+        let (recommendation, rsi_threshold) =
+            if rsi < Decimal::from(self.rsi_oversold) && macd_histogram > Decimal::ZERO {
+                (TradeRecommendation::Buy, self.rsi_oversold)
+            } else if rsi > Decimal::from(self.rsi_overbought) && macd_histogram < Decimal::ZERO {
+                (TradeRecommendation::Sell, self.rsi_overbought)
+            } else {
+                return None;
+            };
+        Some((recommendation, SignalReason::Momentum { rsi, macd_histogram, rsi_threshold }))
     }
 }
 
 impl SignalEngine for QuantSignalEngine {
-    /// Evaluates once per closed 1-minute bar and fires only when a setup
-    /// first appears — see [`closed_bars_at_bar_open`] and [`fire_on_transition`].
+    /// Evaluates once per closed bar and fires only when a setup first
+    /// appears — see [`closed_bars_at_bar_open`] and [`fire_on_transition`].
     fn evaluate(&self, window: &MarketWindow<'_>) -> Option<Signal> {
-        let closes = closed_bars_at_bar_open(window.history, &window.current)?;
+        let closes = closed_bars_at_bar_open(window.history, &window.current, self.bar_secs)?;
         let (recommendation, reason) = fire_on_transition(&closes, |c| self.momentum_rule(c))?;
         Some(Signal {
             pair: window.pair.clone(),
@@ -618,7 +684,8 @@ impl SignalEngine for AiSignalEngine {
     /// Evaluates once per closed 1-minute bar and fires only when the model's
     /// call changes — see [`closed_bars_at_bar_open`] and [`fire_on_transition`].
     fn evaluate(&self, window: &MarketWindow<'_>) -> Option<Signal> {
-        let closes = closed_bars_at_bar_open(window.history, &window.current)?;
+        // The model was trained on 1-minute bars.
+        let closes = closed_bars_at_bar_open(window.history, &window.current, 60)?;
         let (recommendation, reason) = fire_on_transition(&closes, |c| self.model_rule(c))?;
         Some(Signal {
             pair: window.pair.clone(),
@@ -638,8 +705,8 @@ mod tests {
     use bot_core::market::{Pair, TradeRecommendation};
 
     use crate::engine::{
-        calculate_macd, calculate_rsi, closed_bars_at_bar_open, extract_minute_buckets,
-        fire_on_transition, QuantSignalEngine, SignalEngine, SignalReason, TwapSignalEngine,
+        calculate_macd, calculate_rsi, closed_bars_at_bar_open, extract_bar_closes,
+        fire_on_transition, QuantSignalEngine, Signal, SignalEngine, SignalReason, TwapSignalEngine,
     };
     use bot_core::market::{MarketWindow, PricePoint};
 
@@ -692,7 +759,7 @@ mod tests {
         let p3 = point(dec!(105), 0, 3, 0); // min 3: 105 (gaps: min 1 and 2 filled with 102)
         
         let history = [p1, p2];
-        let buckets = extract_minute_buckets(&history, &p3);
+        let buckets = extract_bar_closes(&history, &p3, 60);
         assert_eq!(buckets, vec![dec!(102), dec!(102), dec!(102), dec!(105)]);
     }
 
@@ -864,20 +931,20 @@ mod tests {
     #[test]
     fn closed_bars_is_none_while_the_current_bar_is_still_forming() {
         let hist = [point(dec!(100), 0, 0, 0), point(dec!(101), 0, 1, 10)];
-        assert_eq!(closed_bars_at_bar_open(&hist, &point(dec!(102), 0, 1, 40)), None);
+        assert_eq!(closed_bars_at_bar_open(&hist, &point(dec!(102), 0, 1, 40), 60), None);
     }
 
     #[test]
     fn closed_bars_excludes_the_newly_opened_bar_and_fills_gaps() {
         let hist = [point(dec!(100), 0, 0, 0), point(dec!(101), 0, 0, 50)];
         // Minute 3 opens after a two-minute gap; minutes 1 and 2 closed flat at 101.
-        let closes = closed_bars_at_bar_open(&hist, &point(dec!(105), 0, 3, 5));
+        let closes = closed_bars_at_bar_open(&hist, &point(dec!(105), 0, 3, 5), 60);
         assert_eq!(closes, Some(vec![dec!(101), dec!(101), dec!(101)]));
     }
 
     #[test]
     fn closed_bars_is_none_without_history() {
-        assert_eq!(closed_bars_at_bar_open(&[], &point(dec!(100), 0, 0, 0)), None);
+        assert_eq!(closed_bars_at_bar_open(&[], &point(dec!(100), 0, 0, 0), 60), None);
     }
 
     /// Fake rule: Buy above 100, Sell below 100 — isolates the transition logic.
@@ -949,7 +1016,7 @@ mod tests {
         assert_eq!(signals.len(), 1, "expected exactly one signal, got {signals:?}");
         let s = &signals[0];
         assert_eq!(s.recommendation, TradeRecommendation::Buy);
-        let SignalReason::Momentum { rsi, macd_histogram } = s.reason else {
+        let SignalReason::Momentum { rsi, macd_histogram, .. } = s.reason else {
             panic!("expected a Momentum reason, got {:?}", s.reason);
         };
         assert!(rsi < dec!(30), "RSI {rsi} should be oversold");
@@ -967,5 +1034,64 @@ mod tests {
         // Same history, but the current tick lands inside the last closed bar's minute.
         let mid_bar = point(pts[fired_at - 1].price, 0, (fired_at - 1) as u32, 30);
         assert!(e.evaluate(&window(mid_bar, &pts[..fired_at])).is_none());
+    }
+
+    // ── Configurable bar size and RSI bands ─────────────────────────────────
+
+    #[test]
+    fn five_minute_bars_close_only_on_five_minute_boundaries() {
+        let hist = [point(dec!(100), 0, 0, 0), point(dec!(101), 0, 3, 0)];
+        assert_eq!(closed_bars_at_bar_open(&hist, &point(dec!(102), 0, 4, 59), 300), None);
+        assert_eq!(closed_bars_at_bar_open(&hist, &point(dec!(102), 0, 5, 0), 300), Some(vec![dec!(101)]));
+    }
+
+    /// One tick every `bar_minutes`, starting 00:00 (hours roll over via chrono).
+    fn spaced_series(closes: &[Decimal], bar_minutes: i64) -> Vec<PricePoint> {
+        let start = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
+        closes
+            .iter()
+            .enumerate()
+            .map(|(i, &price)| PricePoint {
+                price,
+                ts: Timestamp::from_utc(start + TimeDelta::minutes(i as i64 * bar_minutes)),
+            })
+            .collect()
+    }
+
+    fn signals_over(e: &QuantSignalEngine, pts: &[PricePoint]) -> Vec<Signal> {
+        (1..pts.len()).filter_map(|i| e.evaluate(&window(pts[i], &pts[..i]))).collect()
+    }
+
+    #[test]
+    fn quant_on_fifteen_minute_bars_fires_one_buy_per_setup() {
+        let e = QuantSignalEngine::new(14, 12, 26, 9).with_bar(TimeDelta::minutes(15)).unwrap();
+        let signals = signals_over(&e, &spaced_series(&oversold_bounce_closes(), 15));
+        assert_eq!(signals.len(), 1, "got {signals:?}");
+        assert_eq!(signals[0].recommendation, TradeRecommendation::Buy);
+    }
+
+    #[test]
+    fn quant_respects_configured_rsi_bands() {
+        // The fixture's RSI is 0; an oversold band of 0 can never be undercut.
+        let e = QuantSignalEngine::new(14, 12, 26, 9).with_rsi_bands(0, 100).unwrap();
+        assert!(signals_over(&e, &minute_series(&oversold_bounce_closes())).is_empty());
+    }
+
+    #[test]
+    fn invalid_bar_or_bands_are_rejected() {
+        let e = || QuantSignalEngine::new(14, 12, 26, 9);
+        assert!(e().with_bar(TimeDelta::seconds(90)).is_err(), "bars must be whole minutes");
+        assert!(e().with_bar(TimeDelta::zero()).is_err());
+        assert!(e().with_rsi_bands(70, 30).is_err(), "oversold must be below overbought");
+        assert!(e().with_rsi_bands(30, 101).is_err());
+    }
+
+    #[test]
+    fn required_history_covers_warmup_plus_transition_bars() {
+        // max(14, 26 + 9) = 35 warm-up bars, +1 previous bar for the transition
+        // check, +1 bar that is still forming.
+        let e = QuantSignalEngine::new(14, 12, 26, 9).with_bar(TimeDelta::minutes(15)).unwrap();
+        assert_eq!(e.required_history(), TimeDelta::minutes(37 * 15));
+        assert_eq!(QuantSignalEngine::new(14, 12, 26, 9).required_history(), TimeDelta::minutes(37));
     }
 }

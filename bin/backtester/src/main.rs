@@ -5,6 +5,7 @@
 mod report;
 mod ticks;
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -68,6 +69,22 @@ struct Args {
 
     #[arg(long, value_enum, default_value = "quant")]
     engine: EngineKind,
+
+    /// Quant bar length in minutes (1, 5, 15, 60, ...). Longer bars trade less often.
+    #[arg(long, default_value = "1")]
+    bar_minutes: i64,
+
+    /// Quant: Buy only when RSI is below this level.
+    #[arg(long, default_value = "30")]
+    rsi_oversold: u32,
+
+    /// Quant: Sell only when RSI is above this level.
+    #[arg(long, default_value = "70")]
+    rsi_overbought: u32,
+
+    /// Append a one-line CSV summary of this run to this file (header written if new).
+    #[arg(long)]
+    summary_csv: Option<PathBuf>,
 
     /// ONNX model for `--engine ai`.
     #[arg(long, default_value = "model.onnx")]
@@ -165,13 +182,24 @@ async fn load(args: &Args, pair: &Pair) -> Result<Vec<Tick>> {
     Ok(ticks::merge_ticks(ticks))
 }
 
-fn build_engine(args: &Args) -> Result<Box<dyn SignalEngine>> {
+/// Builds the engine and the history window the observer must keep for it.
+fn build_engine(args: &Args) -> Result<(Box<dyn SignalEngine>, TimeDelta)> {
+    let hour = TimeDelta::minutes(60);
     Ok(match args.engine {
-        EngineKind::Quant => Box::new(QuantSignalEngine::new(14, 12, 26, 9)),
-        EngineKind::Twap => Box::new(TwapSignalEngine::new(args.twap_threshold_pct, TimeDelta::minutes(60))),
-        EngineKind::Ai => Box::new(
-            AiSignalEngine::new(&args.model, 14, 12, 26, 9)
-                .with_context(|| format!("loading model {}", args.model.display()))?,
+        EngineKind::Quant => {
+            let engine = QuantSignalEngine::new(14, 12, 26, 9)
+                .with_bar(TimeDelta::minutes(args.bar_minutes))?
+                .with_rsi_bands(args.rsi_oversold, args.rsi_overbought)?;
+            let window = engine.required_history();
+            (Box::new(engine), window)
+        }
+        EngineKind::Twap => (Box::new(TwapSignalEngine::new(args.twap_threshold_pct, hour)), hour),
+        EngineKind::Ai => (
+            Box::new(
+                AiSignalEngine::new(&args.model, 14, 12, 26, 9)
+                    .with_context(|| format!("loading model {}", args.model.display()))?,
+            ),
+            hour,
         ),
     })
 }
@@ -202,8 +230,8 @@ async fn replay(
     let trader = PaperTrader::new_with_clock(pool, args.stop_loss_pct, args.max_drawdown_pct, clock.clone())
         .await?
         .with_fee_pct(args.fee)?;
-    let mut observer =
-        Observer::new_with_db(build_engine(args)?, router, trader.clone(), TimeDelta::minutes(60), ticks_db_url).await?;
+    let (engine, window) = build_engine(args)?;
+    let mut observer = Observer::new_with_db(engine, router, trader.clone(), window, ticks_db_url).await?;
 
     let mut samples = Vec::new();
     let mut last_minute = None;
@@ -257,13 +285,53 @@ async fn print_report(
     let wins = pnls.iter().filter(|p| **p > Decimal::ZERO).count();
     let days = Decimal::from((last.ts - first.ts).num_seconds()) / Decimal::from(86_400);
 
+    let max_drawdown = report::max_drawdown_pct(&equity);
+    let sharpe = report::annualized_sharpe(&hourly);
+    let fees = report::fees_paid(&trades, fee);
+    let win_rate = (!pnls.is_empty()).then(|| Decimal::from(wins) / Decimal::from(pnls.len()) * Decimal::ONE_HUNDRED);
+    if let Some(path) = &args.summary_csv {
+        let is_new = !path.exists();
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        if is_new {
+            writeln!(
+                file,
+                "engine,bar_minutes,rsi_oversold,rsi_overbought,stop_loss_pct,fee,from,to,net_pct,hold_pct,\
+                 max_drawdown_pct,sharpe,round_trips,win_rate_pct,fees_paid,exposure_pct"
+            )?;
+        }
+        let opt = |d: Option<Decimal>| d.map_or(String::new(), |v| v.round_dp(2).to_string());
+        writeln!(
+            file,
+            "{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            args.engine,
+            args.bar_minutes,
+            args.rsi_oversold,
+            args.rsi_overbought,
+            args.stop_loss_pct,
+            fee,
+            first.ts.to_rfc3339(),
+            last.ts.to_rfc3339(),
+            net_pct.round_dp(2),
+            hold_pct.round_dp(2),
+            max_drawdown.round_dp(2),
+            opt(sharpe),
+            pnls.len(),
+            opt(win_rate),
+            fees.round_dp(2),
+            exposure_pct.round_dp(1)
+        )?;
+    }
+
     let usd = |d: Decimal| d.round_dp(2);
     let pct = |d: Decimal| format!("{:+}%", d.round_dp(2));
     println!();
     println!(
-        "Backtest: {} | {:?} engine | {} → {} UTC ({:.1} days, {} ticks)",
+        "Backtest: {} | {:?} engine, {}-min bars, RSI {}/{} | {} → {} UTC ({:.1} days, {} ticks)",
         pair.0,
         args.engine,
+        args.bar_minutes,
+        args.rsi_oversold,
+        args.rsi_overbought,
         first.ts.to_rfc3339(),
         last.ts.to_rfc3339(),
         days,
@@ -281,8 +349,8 @@ async fn print_report(
     );
     println!();
     println!("RISK");
-    println!("  Max drawdown         {}%   <- worst fall from a previous high", report::max_drawdown_pct(&equity).round_dp(2));
-    match report::annualized_sharpe(&hourly) {
+    println!("  Max drawdown         {}%   <- worst fall from a previous high", max_drawdown.round_dp(2));
+    match sharpe {
         Some(s) => println!("  Sharpe (annualized)  {}   <- return per unit of risk; above 1 is good, below 0 loses money", s.round_dp(2)),
         None => println!("  Sharpe (annualized)  n/a  <- no variation in value (never traded?)"),
     }
@@ -297,17 +365,11 @@ async fn print_report(
         count(TradeAction::StopLossSell),
         count(TradeAction::DrawdownSell)
     );
-    if pnls.is_empty() {
-        println!("  Round trips          0");
-    } else {
-        println!(
-            "  Round trips          {} won {} ({}%)",
-            pnls.len(),
-            wins,
-            (Decimal::from(wins) / Decimal::from(pnls.len()) * Decimal::ONE_HUNDRED).round_dp(1)
-        );
+    match win_rate {
+        None => println!("  Round trips          0"),
+        Some(rate) => println!("  Round trips          {} won {} ({}%)", pnls.len(), wins, rate.round_dp(1)),
     }
-    println!("  Fees paid            {}", usd(report::fees_paid(&trades, fee)));
+    println!("  Fees paid            {}", usd(fees));
     if count(TradeAction::DrawdownSell) > 0 {
         println!("  NOTE: the drawdown limit froze trading; later signals were ignored.");
     }
