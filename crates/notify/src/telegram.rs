@@ -9,7 +9,11 @@ use bot_core::market::TradeRecommendation;
 /// Internal trait to allow mocking the HTTP client in tests without spinning up a server.
 #[async_trait]
 pub trait HttpClient: Send + Sync {
-    async fn post_json(&self, url: &str, json_payload: &serde_json::Value) -> Result<String, String>;
+    async fn post_json(
+        &self,
+        url: &str,
+        json_payload: &serde_json::Value,
+    ) -> Result<String, String>;
 }
 
 /// Real implementation of HttpClient using reqwest.
@@ -33,7 +37,11 @@ impl Default for ReqwestClient {
 
 #[async_trait]
 impl HttpClient for ReqwestClient {
-    async fn post_json(&self, url: &str, json_payload: &serde_json::Value) -> Result<String, String> {
+    async fn post_json(
+        &self,
+        url: &str,
+        json_payload: &serde_json::Value,
+    ) -> Result<String, String> {
         let response = self
             .client
             .post(url)
@@ -43,7 +51,10 @@ impl HttpClient for ReqwestClient {
             .map_err(|e| e.to_string())?;
 
         if !response.status().is_success() {
-            let error_text = response.text().await.unwrap_or_else(|_| "Unknown error".to_string());
+            let error_text = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
             return Err(format!("API error: {}", error_text));
         }
 
@@ -102,9 +113,9 @@ impl<C: HttpClient> Notifier for TelegramNotifier<C> {
             "https://api.telegram.org/bot{}/sendMessage",
             self.bot_token.expose_secret()
         ));
-        
-        let json_value = serde_json::to_value(&payload)
-            .map_err(|e| NotifyError::Send(e.to_string()))?;
+
+        let json_value =
+            serde_json::to_value(&payload).map_err(|e| NotifyError::Send(e.to_string()))?;
 
         self.client
             .post_json(url.expose_secret(), &json_value)
@@ -126,9 +137,9 @@ impl<C: HttpClient> Notifier for TelegramNotifier<C> {
 mod tests {
     use super::*;
     use crate::notifier::Severity;
+    use bot_core::market::{Pair, TradeRecommendation};
     use rust_decimal::Decimal;
     use signal::engine::{Signal, SignalReason};
-    use bot_core::market::{Pair, TradeRecommendation};
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
@@ -146,8 +157,15 @@ mod tests {
 
     #[async_trait]
     impl HttpClient for MockHttpClient {
-        async fn post_json(&self, url: &str, json_payload: &serde_json::Value) -> Result<String, String> {
-            self.requests.lock().await.push((url.to_string(), json_payload.clone()));
+        async fn post_json(
+            &self,
+            url: &str,
+            json_payload: &serde_json::Value,
+        ) -> Result<String, String> {
+            self.requests
+                .lock()
+                .await
+                .push((url.to_string(), json_payload.clone()));
             Ok("".to_string())
         }
     }
@@ -156,7 +174,7 @@ mod tests {
     async fn test_telegram_notifier_formats_signal() {
         let mock_client = MockHttpClient::new();
         let requests = mock_client.requests.clone();
-        
+
         let notifier = TelegramNotifier::new(
             mock_client,
             Secret::new("fake-token".to_string()),
@@ -183,12 +201,12 @@ mod tests {
 
         let reqs = requests.lock().await;
         assert_eq!(reqs.len(), 1);
-        
+
         let (url, payload) = &reqs[0];
         assert_eq!(url, "https://api.telegram.org/botfake-token/sendMessage");
         assert_eq!(payload["chat_id"], "chat-123");
         assert_eq!(payload["parse_mode"], "Markdown");
-        
+
         let text = payload["text"].as_str().unwrap();
         assert_eq!(
             text,
@@ -201,7 +219,11 @@ mod tests {
 
     #[async_trait]
     impl HttpClient for FailingHttpClient {
-        async fn post_json(&self, url: &str, _json_payload: &serde_json::Value) -> Result<String, String> {
+        async fn post_json(
+            &self,
+            url: &str,
+            _json_payload: &serde_json::Value,
+        ) -> Result<String, String> {
             Err(format!("Connection timeout connecting to {}", url))
         }
     }
@@ -221,7 +243,14 @@ mod tests {
 
         let err = notifier.send(&msg).await.unwrap_err();
         let err_str = err.to_string();
-        assert!(!err_str.contains("super-secret-token-12345"), "Secret token leaked in error message!");
-        assert!(err_str.contains("[REDACTED]"), "Expected [REDACTED] in error message: {}", err_str);
+        assert!(
+            !err_str.contains("super-secret-token-12345"),
+            "Secret token leaked in error message!"
+        );
+        assert!(
+            err_str.contains("[REDACTED]"),
+            "Expected [REDACTED] in error message: {}",
+            err_str
+        );
     }
 }

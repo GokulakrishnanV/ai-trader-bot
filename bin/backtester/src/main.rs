@@ -146,7 +146,9 @@ struct EquitySample {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
     let args = Args::parse();
     let pair = Pair::new(&args.pair);
 
@@ -165,7 +167,9 @@ async fn main() -> Result<()> {
     // and an in-memory database vanishes with its connection. The paper trader
     // and the observer's tick recorder get separate files so neither waits on
     // the other's write lock.
-    let scratch = |name: &str| std::env::temp_dir().join(format!("backtest-{}-{name}.db", std::process::id()));
+    let scratch = |name: &str| {
+        std::env::temp_dir().join(format!("backtest-{}-{name}.db", std::process::id()))
+    };
     let (trader_db, ticks_db) = (scratch("trader"), scratch("ticks"));
     let url = |path: &PathBuf| format!("sqlite://{}?mode=rwc", path.display());
     let result = replay(&args, &pair, ticks, &url(&trader_db), &url(&ticks_db)).await;
@@ -184,7 +188,11 @@ fn write_training_rows(path: &PathBuf, ticks: &[Tick]) -> Result<()> {
     let (first_minute, closes) = export::minute_closes(ticks).context("no ticks to export")?;
     let rows = export::labelled_rows(&closes);
     let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
-    writeln!(out, "bar_open_utc,{},up", signal::features::AI_FEATURE_NAMES.join(","))?;
+    writeln!(
+        out,
+        "bar_open_utc,{},up",
+        signal::features::AI_FEATURE_NAMES.join(",")
+    )?;
     for row in &rows {
         let secs = (first_minute + row.bar as i64) * 60;
         let features: Vec<String> = row.features.iter().map(f64::to_string).collect();
@@ -218,7 +226,10 @@ fn build_engine(args: &Args) -> Result<(Box<dyn SignalEngine>, TimeDelta)> {
             let window = engine.required_history();
             (Box::new(engine), window)
         }
-        EngineKind::Twap => (Box::new(TwapSignalEngine::new(args.twap_threshold_pct, hour)), hour),
+        EngineKind::Twap => (
+            Box::new(TwapSignalEngine::new(args.twap_threshold_pct, hour)),
+            hour,
+        ),
         EngineKind::Ai => {
             let engine = AiSignalEngine::new(&args.model)
                 .with_context(|| format!("loading model {}", args.model.display()))?;
@@ -240,7 +251,10 @@ async fn replay(
 
     let _ = std::fs::remove_file(&args.signals_log);
     let route = Route {
-        notifier: Box::new(FileLoggerNotifier::new_with_clock(args.signals_log.clone(), clock.clone())) as Box<dyn Notifier>,
+        notifier: Box::new(FileLoggerNotifier::new_with_clock(
+            args.signals_log.clone(),
+            clock.clone(),
+        )) as Box<dyn Notifier>,
         min_severity: Severity::Info,
     };
     let router = NotificationRouter::new(vec![route], TimeDelta::minutes(5), clock.clone());
@@ -250,12 +264,21 @@ async fn replay(
     let options = SqliteConnectOptions::from_str(trader_db_url)?
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Off);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(2).connect_with(options).await?;
-    let trader = PaperTrader::new_with_clock(pool, args.stop_loss_pct, args.max_drawdown_pct, clock.clone())
-        .await?
-        .with_fee_pct(args.fee)?;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await?;
+    let trader = PaperTrader::new_with_clock(
+        pool,
+        args.stop_loss_pct,
+        args.max_drawdown_pct,
+        clock.clone(),
+    )
+    .await?
+    .with_fee_pct(args.fee)?;
     let (engine, window) = build_engine(args)?;
-    let mut observer = Observer::new_with_db(engine, router, trader.clone(), window, ticks_db_url).await?;
+    let mut observer =
+        Observer::new_with_db(engine, router, trader.clone(), window, ticks_db_url).await?;
 
     let mut samples = Vec::new();
     let mut last_minute = None;
@@ -268,7 +291,11 @@ async fn replay(
         if last_minute != Some(minute) {
             last_minute = Some(minute);
             let b = trader.balances(&pair.0).await?;
-            samples.push(EquitySample { ts, equity: b.quote + b.base * price, in_position: b.base > Decimal::ZERO });
+            samples.push(EquitySample {
+                ts,
+                equity: b.quote + b.base * price,
+                in_position: b.base > Decimal::ZERO,
+            });
         }
     }
     observer.shutdown().await;
@@ -289,7 +316,11 @@ async fn print_report(
     let start_equity = samples.first().map_or(Decimal::ZERO, |s| s.equity);
     let end_equity = end.quote + end.base * last.price;
     let net = end_equity - start_equity;
-    let net_pct = if start_equity.is_zero() { Decimal::ZERO } else { net / start_equity * Decimal::ONE_HUNDRED };
+    let net_pct = if start_equity.is_zero() {
+        Decimal::ZERO
+    } else {
+        net / start_equity * Decimal::ONE_HUNDRED
+    };
     let hold_pct = report::buy_and_hold_return_pct(first.price, last.price, fee);
 
     let equity: Vec<Decimal> = samples.iter().map(|s| s.equity).collect();
@@ -300,7 +331,8 @@ async fn print_report(
     let exposure_pct = if samples.is_empty() {
         Decimal::ZERO
     } else {
-        Decimal::from(samples.iter().filter(|s| s.in_position).count()) / Decimal::from(samples.len())
+        Decimal::from(samples.iter().filter(|s| s.in_position).count())
+            / Decimal::from(samples.len())
             * Decimal::ONE_HUNDRED
     };
 
@@ -312,10 +344,14 @@ async fn print_report(
     let max_drawdown = report::max_drawdown_pct(&equity);
     let sharpe = report::annualized_sharpe(&hourly);
     let fees = report::fees_paid(&trades, fee);
-    let win_rate = (!pnls.is_empty()).then(|| Decimal::from(wins) / Decimal::from(pnls.len()) * Decimal::ONE_HUNDRED);
+    let win_rate = (!pnls.is_empty())
+        .then(|| Decimal::from(wins) / Decimal::from(pnls.len()) * Decimal::ONE_HUNDRED);
     if let Some(path) = &args.summary_csv {
         let is_new = !path.exists();
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
         if is_new {
             writeln!(
                 file,
@@ -366,16 +402,25 @@ async fn print_report(
     println!("  Start value          {} (quote units)", usd(start_equity));
     println!("  End value            {}", usd(end_equity));
     println!("  Net profit/loss      {} ({})", usd(net), pct(net_pct));
-    println!("  Buy & hold           {}   <- benchmark: buy everything at the start and wait", pct(hold_pct));
+    println!(
+        "  Buy & hold           {}   <- benchmark: buy everything at the start and wait",
+        pct(hold_pct)
+    );
     println!(
         "  Beat buy & hold?     {}",
         if net_pct > hold_pct { "YES" } else { "NO" }
     );
     println!();
     println!("RISK");
-    println!("  Max drawdown         {}%   <- worst fall from a previous high", max_drawdown.round_dp(2));
+    println!(
+        "  Max drawdown         {}%   <- worst fall from a previous high",
+        max_drawdown.round_dp(2)
+    );
     match sharpe {
-        Some(s) => println!("  Sharpe (annualized)  {}   <- return per unit of risk; above 1 is good, below 0 loses money", s.round_dp(2)),
+        Some(s) => println!(
+            "  Sharpe (annualized)  {}   <- return per unit of risk; above 1 is good, below 0 loses money",
+            s.round_dp(2)
+        ),
         None => println!("  Sharpe (annualized)  n/a  <- no variation in value (never traded?)"),
     }
     println!("  Time in market       {}%", exposure_pct.round_dp(1));
@@ -391,7 +436,12 @@ async fn print_report(
     );
     match win_rate {
         None => println!("  Round trips          0"),
-        Some(rate) => println!("  Round trips          {} won {} ({}%)", pnls.len(), wins, rate.round_dp(1)),
+        Some(rate) => println!(
+            "  Round trips          {} won {} ({}%)",
+            pnls.len(),
+            wins,
+            rate.round_dp(1)
+        ),
     }
     println!("  Fees paid            {}", usd(fees));
     if count(TradeAction::DrawdownSell) > 0 {

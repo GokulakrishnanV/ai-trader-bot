@@ -115,11 +115,7 @@ impl<P, C: Clock + Clone> EvmMarketDataSource<P, C> {
     ///
     /// # Returns
     /// An instantiated [`EvmMarketDataSource`] ready to establish log filters and event streams.
-    pub fn new_with_metadata(
-        provider: P,
-        pool_map: HashMap<Pair, PoolMetadata>,
-        clock: C,
-    ) -> Self {
+    pub fn new_with_metadata(provider: P, pool_map: HashMap<Pair, PoolMetadata>, clock: C) -> Self {
         Self {
             provider: Arc::new(provider),
             pool_map,
@@ -185,7 +181,10 @@ impl<P: Provider + Send + Sync + 'static, C: Clock + Clone + Send + Sync + 'stat
             ) {
                 Some(p) if !p.is_zero() => p,
                 _ => {
-                    tracing::warn!("Failed to compute valid Uniswap v3 price for pool {}", address);
+                    tracing::warn!(
+                        "Failed to compute valid Uniswap v3 price for pool {}",
+                        address
+                    );
                     return None;
                 }
             };
@@ -247,4 +246,3 @@ mod tests {
         assert_eq!(compute_uniswap_v3_price(U256::ZERO, 18, 6, false), None);
     }
 }
-

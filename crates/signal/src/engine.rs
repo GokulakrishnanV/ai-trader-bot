@@ -1,8 +1,8 @@
 //! `SignalEngine` — pure dislocation detection. No I/O, no real clock, no
 //! logging. See blueprint §2.5 and §6 tests 4–7.
 
-use bot_core::math;
 use bot_core::market::{Pair, TradeRecommendation};
+use bot_core::math;
 use chrono::TimeDelta;
 use rust_decimal::Decimal;
 
@@ -129,7 +129,12 @@ impl SignalEngine for TwapSignalEngine {
         let mut sum_price_time = Decimal::ZERO;
         let mut prev_tick = first;
 
-        for tick in window.history.iter().skip(1).chain(std::iter::once(&window.current)) {
+        for tick in window
+            .history
+            .iter()
+            .skip(1)
+            .chain(std::iter::once(&window.current))
+        {
             let duration = (tick.ts - prev_tick.ts).num_seconds();
             if duration > 0 {
                 sum_price_time += prev_tick.price * Decimal::from(duration);
@@ -139,7 +144,12 @@ impl SignalEngine for TwapSignalEngine {
 
         let total_seconds = total_elapsed.num_seconds();
         let twap = if total_seconds == 0 {
-            let sum: Decimal = window.history.iter().chain(std::iter::once(&window.current)).map(|t| t.price).sum();
+            let sum: Decimal = window
+                .history
+                .iter()
+                .chain(std::iter::once(&window.current))
+                .map(|t| t.price)
+                .sum();
             let count = Decimal::from(window.history.len() + 1);
             sum / count
         } else {
@@ -188,7 +198,11 @@ const MAX_GAP_FILL_BARS: i64 = 120;
 ///
 /// # Returns
 /// Closing prices (quote-per-base), oldest first; the last may still be forming.
-pub fn extract_bar_closes(history: &[PricePoint], current: &PricePoint, bar_secs: i64) -> Vec<Decimal> {
+pub fn extract_bar_closes(
+    history: &[PricePoint],
+    current: &PricePoint,
+    bar_secs: i64,
+) -> Vec<Decimal> {
     let mut closes: Vec<Decimal> = Vec::new();
     let mut open_bar: Option<i64> = None;
     for tick in history.iter().chain(std::iter::once(current)) {
@@ -233,7 +247,11 @@ pub fn extract_bar_closes(history: &[PricePoint], current: &PricePoint, bar_secs
 /// # Returns
 /// Closing prices (quote-per-base) of the closed bars, oldest first, with
 /// empty bars forward-filled as in [`extract_bar_closes`].
-pub fn closed_bars_at_bar_open(history: &[PricePoint], current: &PricePoint, bar_secs: i64) -> Option<Vec<Decimal>> {
+pub fn closed_bars_at_bar_open(
+    history: &[PricePoint],
+    current: &PricePoint,
+    bar_secs: i64,
+) -> Option<Vec<Decimal>> {
     let last = history.last()?;
     if current.ts.timestamp().div_euclid(bar_secs) <= last.ts.timestamp().div_euclid(bar_secs) {
         return None;
@@ -275,41 +293,41 @@ pub(crate) fn calculate_rsi(prices: &[Decimal], period: usize) -> Option<Decimal
     if period == 0 || prices.len() <= period {
         return None;
     }
-    
+
     let mut gains = Decimal::ZERO;
     let mut losses = Decimal::ZERO;
-    
+
     for i in 1..=period {
-        let change = prices[i] - prices[i-1];
+        let change = prices[i] - prices[i - 1];
         if change > Decimal::ZERO {
             gains += change;
         } else {
             losses -= change;
         }
     }
-    
+
     let mut avg_gain = gains / Decimal::from(period);
     let mut avg_loss = losses / Decimal::from(period);
-    
+
     for i in (period + 1)..prices.len() {
-        let change = prices[i] - prices[i-1];
+        let change = prices[i] - prices[i - 1];
         let (gain, loss) = if change > Decimal::ZERO {
             (change, Decimal::ZERO)
         } else {
             (Decimal::ZERO, -change)
         };
-        
+
         avg_gain = (avg_gain * Decimal::from(period - 1) + gain) / Decimal::from(period);
         avg_loss = (avg_loss * Decimal::from(period - 1) + loss) / Decimal::from(period);
     }
-    
+
     if avg_loss == Decimal::ZERO {
         if avg_gain == Decimal::ZERO {
             return Some(Decimal::from(50)); // Flat market: neutral RSI
         }
         return Some(Decimal::from(100)); // All gains, no losses: RSI = 100
     }
-    
+
     let rs = match avg_gain.checked_div(avg_loss) {
         Some(val) => val,
         None => return Some(Decimal::from(100)), // Overflows imply overwhelming gains
@@ -324,32 +342,37 @@ fn calculate_ema(prices: &[Decimal], period: usize) -> Option<Vec<Decimal>> {
     if prices.len() < period || period == 0 {
         return None;
     }
-    
+
     let mut emas = Vec::with_capacity(prices.len());
     let multiplier = Decimal::from(2) / Decimal::from(period + 1);
-    
+
     // Initial SMA
     let sum: Decimal = prices.iter().take(period).sum();
     let sma = sum / Decimal::from(period);
-    
-    for _ in 0..period-1 {
+
+    for _ in 0..period - 1 {
         emas.push(Decimal::ZERO);
     }
     emas.push(sma);
-    
+
     for i in period..prices.len() {
-        let prev_ema = emas[i-1];
+        let prev_ema = emas[i - 1];
         let ema = (prices[i] - prev_ema) * multiplier + prev_ema;
         emas.push(ema);
     }
-    
+
     Some(emas)
 }
 
-pub(crate) fn calculate_macd(prices: &[Decimal], fast_period: usize, slow_period: usize, signal_period: usize) -> Option<(Decimal, Decimal)> {
+pub(crate) fn calculate_macd(
+    prices: &[Decimal],
+    fast_period: usize,
+    slow_period: usize,
+    signal_period: usize,
+) -> Option<(Decimal, Decimal)> {
     let fast_emas = calculate_ema(prices, fast_period)?;
     let slow_emas = calculate_ema(prices, slow_period)?;
-    
+
     let mut macd_line = Vec::with_capacity(prices.len());
     for i in 0..prices.len() {
         if i >= slow_period - 1 {
@@ -358,13 +381,13 @@ pub(crate) fn calculate_macd(prices: &[Decimal], fast_period: usize, slow_period
             macd_line.push(Decimal::ZERO);
         }
     }
-    
+
     let valid_macd = &macd_line[(slow_period - 1)..];
     let signal_emas = calculate_ema(valid_macd, signal_period)?;
-    
+
     let current_macd = *macd_line.last()?;
     let current_signal = *signal_emas.last()?;
-    
+
     Some((current_macd, current_signal))
 }
 
@@ -471,7 +494,8 @@ impl QuantSignalEngine {
             return None;
         }
         let rsi = calculate_rsi(closes, self.rsi_period)?;
-        let (macd, macd_signal) = calculate_macd(closes, self.macd_fast, self.macd_slow, self.macd_signal)?;
+        let (macd, macd_signal) =
+            calculate_macd(closes, self.macd_fast, self.macd_slow, self.macd_signal)?;
         let macd_histogram = macd - macd_signal;
 
         let (recommendation, rsi_threshold) =
@@ -482,7 +506,14 @@ impl QuantSignalEngine {
             } else {
                 return None;
             };
-        Some((recommendation, SignalReason::Momentum { rsi, macd_histogram, rsi_threshold }))
+        Some((
+            recommendation,
+            SignalReason::Momentum {
+                rsi,
+                macd_histogram,
+                rsi_threshold,
+            },
+        ))
     }
 }
 
@@ -614,7 +645,7 @@ impl AiSignalEngine {
                 return None;
             }
         };
-        
+
         let inputs = ort::inputs![input_name => input_tensor];
         let outputs = match session.run(inputs) {
             Ok(out) => out,
@@ -623,14 +654,14 @@ impl AiSignalEngine {
                 return None;
             }
         };
-        
+
         // Probability thresholding:
         // Attempt to extract probability slice from outputs[1] if present.
         let prob_up: Option<f32> = if outputs.len() > 1 {
             outputs.values().nth(1).and_then(|out| {
-                out.try_extract_tensor::<f32>().ok().and_then(|tensor| {
-                    tensor.1.get(1).copied()
-                })
+                out.try_extract_tensor::<f32>()
+                    .ok()
+                    .and_then(|tensor| tensor.1.get(1).copied())
             })
         } else {
             None
@@ -638,14 +669,19 @@ impl AiSignalEngine {
 
         let discrete_label = if prob_up.is_none() {
             outputs.values().next().and_then(|output_value| {
-                output_value.try_extract_tensor::<i64>().ok().and_then(|t| t.1.first().copied())
+                output_value
+                    .try_extract_tensor::<i64>()
+                    .ok()
+                    .and_then(|t| t.1.first().copied())
             })
         } else {
             None
         };
 
         let recommendation = classify_recommendation(prob_up, discrete_label)?;
-        let prob_up = prob_up.and_then(|p| Decimal::try_from(p).ok()).map(|p| p.round_dp(4));
+        let prob_up = prob_up
+            .and_then(|p| Decimal::try_from(p).ok())
+            .map(|p| p.round_dp(4));
         Some((recommendation, SignalReason::Model { prob_up }))
     }
 }
@@ -669,25 +705,37 @@ impl SignalEngine for AiSignalEngine {
 #[cfg(test)]
 mod tests {
     use bot_core::clock::Timestamp;
+    use bot_core::market::{Pair, TradeRecommendation};
     use chrono::{TimeDelta, TimeZone, Utc};
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
-    use bot_core::market::{Pair, TradeRecommendation};
 
     use crate::engine::{
-        calculate_macd, calculate_rsi, closed_bars_at_bar_open, extract_bar_closes,
-        fire_on_transition, QuantSignalEngine, Signal, SignalEngine, SignalReason, TwapSignalEngine,
+        QuantSignalEngine, Signal, SignalEngine, SignalReason, TwapSignalEngine, calculate_macd,
+        calculate_rsi, closed_bars_at_bar_open, extract_bar_closes, fire_on_transition,
     };
     use bot_core::market::{MarketWindow, PricePoint};
 
     #[test]
     fn test_calculate_rsi() {
         let prices = vec![
-            dec!(44.34), dec!(44.09), dec!(44.15), dec!(43.61), dec!(44.33),
-            dec!(44.83), dec!(45.10), dec!(45.42), dec!(45.84), dec!(46.08),
-            dec!(45.89), dec!(46.03), dec!(45.61), dec!(46.28), dec!(46.28)
+            dec!(44.34),
+            dec!(44.09),
+            dec!(44.15),
+            dec!(43.61),
+            dec!(44.33),
+            dec!(44.83),
+            dec!(45.10),
+            dec!(45.42),
+            dec!(45.84),
+            dec!(46.08),
+            dec!(45.89),
+            dec!(46.03),
+            dec!(45.61),
+            dec!(46.28),
+            dec!(46.28),
         ];
-        
+
         let rsi = calculate_rsi(&prices, 14).unwrap();
         // roughly ~70 for this sequence
         assert!(rsi > dec!(60) && rsi < dec!(80));
@@ -727,7 +775,7 @@ mod tests {
         let p1 = point(dec!(100), 0, 0, 0); // min 0: 100
         let p2 = point(dec!(102), 0, 0, 30); // min 0: 102
         let p3 = point(dec!(105), 0, 3, 0); // min 3: 105 (gaps: min 1 and 2 filled with 102)
-        
+
         let history = [p1, p2];
         let buckets = extract_bar_closes(&history, &p3, 60);
         assert_eq!(buckets, vec![dec!(102), dec!(102), dec!(102), dec!(105)]);
@@ -744,10 +792,7 @@ mod tests {
         }
     }
 
-    fn engine(
-        threshold_pct: Decimal,
-        max_window: TimeDelta,
-    ) -> TwapSignalEngine {
+    fn engine(threshold_pct: Decimal, max_window: TimeDelta) -> TwapSignalEngine {
         TwapSignalEngine::new(threshold_pct, max_window)
     }
 
@@ -776,7 +821,12 @@ mod tests {
         let hist = [point(dec!(100), 0, 0, 0)];
         let snapshot = window(point(dec!(105), 0, 1, 0), &hist);
         let signal = e.evaluate(&snapshot).expect("expected a signal to fire");
-        let SignalReason::TwapDeviation { deviation_pct, span, .. } = signal.reason else {
+        let SignalReason::TwapDeviation {
+            deviation_pct,
+            span,
+            ..
+        } = signal.reason
+        else {
             panic!("expected a TWAP reason, got {:?}", signal.reason);
         };
         assert_eq!(deviation_pct, dec!(5.0000));
@@ -887,7 +937,9 @@ mod tests {
         let hist = [point(dec!(100), 0, 0, 0)];
         let snapshot = window(point(dec!(105), 0, 0, 0), &hist);
         let signal = e.evaluate(&snapshot).expect("expected a signal to fire");
-        assert!(matches!(signal.reason, SignalReason::TwapDeviation { span, .. } if span == TimeDelta::zero()));
+        assert!(
+            matches!(signal.reason, SignalReason::TwapDeviation { span, .. } if span == TimeDelta::zero())
+        );
     }
 
     #[test]
@@ -901,7 +953,10 @@ mod tests {
     #[test]
     fn closed_bars_is_none_while_the_current_bar_is_still_forming() {
         let hist = [point(dec!(100), 0, 0, 0), point(dec!(101), 0, 1, 10)];
-        assert_eq!(closed_bars_at_bar_open(&hist, &point(dec!(102), 0, 1, 40), 60), None);
+        assert_eq!(
+            closed_bars_at_bar_open(&hist, &point(dec!(102), 0, 1, 40), 60),
+            None
+        );
     }
 
     #[test]
@@ -914,7 +969,10 @@ mod tests {
 
     #[test]
     fn closed_bars_is_none_without_history() {
-        assert_eq!(closed_bars_at_bar_open(&[], &point(dec!(100), 0, 0, 0), 60), None);
+        assert_eq!(
+            closed_bars_at_bar_open(&[], &point(dec!(100), 0, 0, 0), 60),
+            None
+        );
     }
 
     /// Fake rule: Buy above 100, Sell below 100 — isolates the transition logic.
@@ -983,14 +1041,26 @@ mod tests {
             .filter_map(|i| e.evaluate(&window(pts[i], &pts[..i])))
             .collect();
 
-        assert_eq!(signals.len(), 1, "expected exactly one signal, got {signals:?}");
+        assert_eq!(
+            signals.len(),
+            1,
+            "expected exactly one signal, got {signals:?}"
+        );
         let s = &signals[0];
         assert_eq!(s.recommendation, TradeRecommendation::Buy);
-        let SignalReason::Momentum { rsi, macd_histogram, .. } = s.reason else {
+        let SignalReason::Momentum {
+            rsi,
+            macd_histogram,
+            ..
+        } = s.reason
+        else {
             panic!("expected a Momentum reason, got {:?}", s.reason);
         };
         assert!(rsi < dec!(30), "RSI {rsi} should be oversold");
-        assert!(macd_histogram > Decimal::ZERO, "histogram {macd_histogram} should be positive");
+        assert!(
+            macd_histogram > Decimal::ZERO,
+            "histogram {macd_histogram} should be positive"
+        );
     }
 
     #[test]
@@ -1011,8 +1081,14 @@ mod tests {
     #[test]
     fn five_minute_bars_close_only_on_five_minute_boundaries() {
         let hist = [point(dec!(100), 0, 0, 0), point(dec!(101), 0, 3, 0)];
-        assert_eq!(closed_bars_at_bar_open(&hist, &point(dec!(102), 0, 4, 59), 300), None);
-        assert_eq!(closed_bars_at_bar_open(&hist, &point(dec!(102), 0, 5, 0), 300), Some(vec![dec!(101)]));
+        assert_eq!(
+            closed_bars_at_bar_open(&hist, &point(dec!(102), 0, 4, 59), 300),
+            None
+        );
+        assert_eq!(
+            closed_bars_at_bar_open(&hist, &point(dec!(102), 0, 5, 0), 300),
+            Some(vec![dec!(101)])
+        );
     }
 
     /// One tick every `bar_minutes`, starting 00:00 (hours roll over via chrono).
@@ -1029,12 +1105,16 @@ mod tests {
     }
 
     fn signals_over(e: &QuantSignalEngine, pts: &[PricePoint]) -> Vec<Signal> {
-        (1..pts.len()).filter_map(|i| e.evaluate(&window(pts[i], &pts[..i]))).collect()
+        (1..pts.len())
+            .filter_map(|i| e.evaluate(&window(pts[i], &pts[..i])))
+            .collect()
     }
 
     #[test]
     fn quant_on_fifteen_minute_bars_fires_one_buy_per_setup() {
-        let e = QuantSignalEngine::new(14, 12, 26, 9).with_bar(TimeDelta::minutes(15)).unwrap();
+        let e = QuantSignalEngine::new(14, 12, 26, 9)
+            .with_bar(TimeDelta::minutes(15))
+            .unwrap();
         let signals = signals_over(&e, &spaced_series(&oversold_bounce_closes(), 15));
         assert_eq!(signals.len(), 1, "got {signals:?}");
         assert_eq!(signals[0].recommendation, TradeRecommendation::Buy);
@@ -1043,16 +1123,24 @@ mod tests {
     #[test]
     fn quant_respects_configured_rsi_bands() {
         // The fixture's RSI is 0; an oversold band of 0 can never be undercut.
-        let e = QuantSignalEngine::new(14, 12, 26, 9).with_rsi_bands(0, 100).unwrap();
+        let e = QuantSignalEngine::new(14, 12, 26, 9)
+            .with_rsi_bands(0, 100)
+            .unwrap();
         assert!(signals_over(&e, &minute_series(&oversold_bounce_closes())).is_empty());
     }
 
     #[test]
     fn invalid_bar_or_bands_are_rejected() {
         let e = || QuantSignalEngine::new(14, 12, 26, 9);
-        assert!(e().with_bar(TimeDelta::seconds(90)).is_err(), "bars must be whole minutes");
+        assert!(
+            e().with_bar(TimeDelta::seconds(90)).is_err(),
+            "bars must be whole minutes"
+        );
         assert!(e().with_bar(TimeDelta::zero()).is_err());
-        assert!(e().with_rsi_bands(70, 30).is_err(), "oversold must be below overbought");
+        assert!(
+            e().with_rsi_bands(70, 30).is_err(),
+            "oversold must be below overbought"
+        );
         assert!(e().with_rsi_bands(30, 101).is_err());
     }
 
@@ -1060,8 +1148,13 @@ mod tests {
     fn required_history_covers_warmup_plus_transition_bars() {
         // max(14, 26 + 9) = 35 warm-up bars, +1 previous bar for the transition
         // check, +1 bar that is still forming.
-        let e = QuantSignalEngine::new(14, 12, 26, 9).with_bar(TimeDelta::minutes(15)).unwrap();
+        let e = QuantSignalEngine::new(14, 12, 26, 9)
+            .with_bar(TimeDelta::minutes(15))
+            .unwrap();
         assert_eq!(e.required_history(), TimeDelta::minutes(37 * 15));
-        assert_eq!(QuantSignalEngine::new(14, 12, 26, 9).required_history(), TimeDelta::minutes(37));
+        assert_eq!(
+            QuantSignalEngine::new(14, 12, 26, 9).required_history(),
+            TimeDelta::minutes(37)
+        );
     }
 }

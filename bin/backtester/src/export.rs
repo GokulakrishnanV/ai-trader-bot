@@ -52,7 +52,11 @@ pub fn labelled_rows(closes: &[Decimal]) -> Vec<Row> {
     (AI_LOOKBACK_BARS - 1..last_labelled)
         .filter_map(|bar| {
             let features = ai_features(&closes[bar + 1 - AI_LOOKBACK_BARS..=bar])?;
-            Some(Row { bar, features, up: closes[bar + LABEL_HORIZON_BARS] > closes[bar] })
+            Some(Row {
+                bar,
+                features,
+                up: closes[bar + LABEL_HORIZON_BARS] > closes[bar],
+            })
         })
         .collect()
 }
@@ -66,16 +70,27 @@ mod tests {
     use rust_decimal_macros::dec;
 
     fn tick(price: Decimal, secs: i64) -> Tick {
-        Tick { pair: Pair::new("WETH/USDC"), price, ts: Timestamp::from_utc(Utc.timestamp_opt(secs, 0).unwrap()) }
+        Tick {
+            pair: Pair::new("WETH/USDC"),
+            price,
+            ts: Timestamp::from_utc(Utc.timestamp_opt(secs, 0).unwrap()),
+        }
     }
 
     #[test]
     fn minute_closes_take_the_last_tick_and_fill_gaps_without_limit() {
-        let ticks = [tick(dec!(1), 600), tick(dec!(2), 630), tick(dec!(5), 60 * 10 + 60 * 300)];
+        let ticks = [
+            tick(dec!(1), 600),
+            tick(dec!(2), 630),
+            tick(dec!(5), 60 * 10 + 60 * 300),
+        ];
         let (first, closes) = minute_closes(&ticks).unwrap();
         assert_eq!(first, 10);
         assert_eq!(closes.len(), 301);
-        assert_eq!((closes[0], closes[150], closes[300]), (dec!(2), dec!(2), dec!(5)));
+        assert_eq!(
+            (closes[0], closes[150], closes[300]),
+            (dec!(2), dec!(2), dec!(5))
+        );
     }
 
     #[test]

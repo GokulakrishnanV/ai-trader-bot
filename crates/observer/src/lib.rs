@@ -2,22 +2,20 @@
 
 pub mod observer;
 
-pub use observer::{ObserverError};
+pub use observer::ObserverError;
 
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
 
-    
-
     use bot_core::clock::{FakeClock, Timestamp};
     use bot_core::market::{Pair, Tick};
     use datasource::MockMarketDataSource;
+    use executor::paper::{ExecutionError, Executor};
     use notify::notifier::{Channel, NotificationKind, Severity};
     use notify::router::{NotificationRouter, Route};
     use notify::spy::SpyNotifier;
-    use signal::engine::{TwapSignalEngine, Signal};
-    use executor::paper::{Executor, ExecutionError};
+    use signal::engine::{Signal, TwapSignalEngine};
 
     use chrono::TimeDelta;
 
@@ -51,14 +49,20 @@ mod tests {
     /// can inspect recorded calls.
     async fn make_observer(
         threshold_pct: &str,
-    ) -> (Observer<TwapSignalEngine, FakeClock, MockExecutor>, SpyNotifier) {
+    ) -> (
+        Observer<TwapSignalEngine, FakeClock, MockExecutor>,
+        SpyNotifier,
+    ) {
         make_observer_at(threshold_pct, "sqlite::memory:").await
     }
 
     async fn make_observer_at(
         threshold_pct: &str,
         db_url: &str,
-    ) -> (Observer<TwapSignalEngine, FakeClock, MockExecutor>, SpyNotifier) {
+    ) -> (
+        Observer<TwapSignalEngine, FakeClock, MockExecutor>,
+        SpyNotifier,
+    ) {
         let spy = SpyNotifier::new(Channel::Telegram);
         let clock = FakeClock::new(ts(0));
         let router = NotificationRouter::new(
@@ -69,11 +73,16 @@ mod tests {
             TimeDelta::seconds(60),
             clock,
         );
-        let engine = TwapSignalEngine::new(
-            threshold_pct.parse().unwrap(),
+        let engine = TwapSignalEngine::new(threshold_pct.parse().unwrap(), TimeDelta::seconds(300));
+        let obs = Observer::new_with_db(
+            engine,
+            router,
+            MockExecutor,
             TimeDelta::seconds(300),
-        );
-        let obs = Observer::new_with_db(engine, router, MockExecutor, TimeDelta::seconds(300), db_url).await.unwrap();
+            db_url,
+        )
+        .await
+        .unwrap();
         (obs, spy)
     }
 
@@ -193,9 +202,7 @@ mod tests {
     async fn subscribe_failure_surfaces_as_observer_error() {
         let (mut obs, spy) = make_observer("5").await;
         let mock = MockMarketDataSource::new_failing("auth failed".to_string());
-        let result = obs
-            .run_stream(&mock, &[Pair::new("ETH/USDC")])
-            .await;
+        let result = obs.run_stream(&mock, &[Pair::new("ETH/USDC")]).await;
         assert!(matches!(result, Err(ObserverError::Subscribe(_))));
         assert!(spy.calls().is_empty());
     }
@@ -210,14 +217,16 @@ mod tests {
             pair: Pair::new("ETH/USDC"),
             price: "2000".parse().unwrap(),
             ts: ts(0),
-        }).await;
+        })
+        .await;
 
         // Ingest BTC at 60000
         obs.process_tick(Tick {
             pair: Pair::new("BTC/USDC"),
             price: "60000".parse().unwrap(),
             ts: ts(10),
-        }).await;
+        })
+        .await;
 
         // Ingest ETH at 2010 (0.5% move from 2000, nowhere near 5% threshold)
         // If BTC(60000) was in ETH history, this would fire a false ~96% crash signal!
@@ -225,9 +234,13 @@ mod tests {
             pair: Pair::new("ETH/USDC"),
             price: "2010".parse().unwrap(),
             ts: ts(20),
-        }).await;
+        })
+        .await;
 
-        assert!(spy.calls().is_empty(), "ETH window must not be contaminated by BTC tick!");
+        assert!(
+            spy.calls().is_empty(),
+            "ETH window must not be contaminated by BTC tick!"
+        );
     }
 
     // ── Shutdown ─────────────────────────────────────────────────────────────
@@ -236,7 +249,8 @@ mod tests {
     /// closes) and every processed tick must be on disk afterwards.
     #[tokio::test]
     async fn shutdown_returns_and_flushes_every_tick() {
-        let path = std::env::temp_dir().join(format!("observer-shutdown-{}.db", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("observer-shutdown-{}.db", std::process::id()));
         let url = format!("sqlite://{}?mode=rwc", path.display());
         let (mut obs, _spy) = make_observer_at("5", &url).await;
         obs.process_tick(tick("100", 0)).await;
@@ -247,7 +261,10 @@ mod tests {
             .expect("shutdown hung: persistence worker never exited");
 
         let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
-        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ticks").fetch_one(&pool).await.unwrap();
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ticks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         pool.close().await;
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));

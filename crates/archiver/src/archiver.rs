@@ -1,12 +1,12 @@
-use sqlx::{SqlitePool, Row};
-use std::path::{Path, PathBuf};
-use std::fs;
+use chrono::{TimeDelta, Utc};
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use std::fs::File;
-use chrono::{Utc, TimeDelta};
 use serde::Serialize;
-use tracing::{info, warn, error};
+use sqlx::{Row, SqlitePool};
+use std::fs;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use tracing::{error, info, warn};
 
 #[derive(Serialize)]
 struct TickRow {
@@ -58,12 +58,17 @@ impl DataArchiver {
 
             let start_ts: i64 = ticks_res.first().unwrap().get("timestamp_secs");
             let end_ts: i64 = ticks_res.last().unwrap().get("timestamp_secs");
-            
+
             let safe_pair = pair.replace("/", "_");
             let filename = format!("{}_{}_{}.csv.gz", safe_pair, start_ts, end_ts);
             let filepath = self.archive_dir.join(&filename);
 
-            info!("Archiving {} old ticks for {} to {:?}", ticks_res.len(), pair, filepath);
+            info!(
+                "Archiving {} old ticks for {} to {:?}",
+                ticks_res.len(),
+                pair,
+                filepath
+            );
 
             let mut tx = self.pool.begin().await?;
 
@@ -94,7 +99,10 @@ impl DataArchiver {
             }
 
             if !success || wtr.flush().is_err() {
-                error!("Failed to flush archive writer, aborting transaction for {}", pair);
+                error!(
+                    "Failed to flush archive writer, aborting transaction for {}",
+                    pair
+                );
                 if filepath.exists() {
                     let _ = fs::remove_file(filepath);
                 }
@@ -125,7 +133,7 @@ impl DataArchiver {
         for entry in fs::read_dir(&self.archive_dir)? {
             let entry = entry?;
             let path = entry.path();
-            
+
             if path.is_file() {
                 if let Some(ext) = path.extension() {
                     if ext == "gz" {
@@ -162,7 +170,7 @@ mod tests {
                 pair TEXT NOT NULL,
                 price TEXT NOT NULL,
                 timestamp_secs INTEGER NOT NULL
-            )"
+            )",
         )
         .execute(&pool)
         .await
@@ -190,7 +198,7 @@ mod tests {
             .unwrap();
 
         let archiver = DataArchiver::new(pool.clone(), dir.path());
-        
+
         // Archive
         archiver.archive_historical_data(cutoff).await.unwrap();
 

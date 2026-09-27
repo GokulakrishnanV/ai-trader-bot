@@ -3,8 +3,8 @@ use crate::notifier::{Channel, Notification, NotificationKind, Notifier, NotifyE
 use async_trait::async_trait;
 use bot_core::clock::{Clock, SystemClock};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::Mutex;
@@ -66,7 +66,11 @@ impl<C: Clock> Notifier for FileLoggerNotifier<C> {
             NotificationKind::Signal(s) => {
                 self.signal_count.fetch_add(1, Ordering::Relaxed);
                 // One line per signal keeps the log greppable.
-                format!("[{}] SIGNAL: {}\n", timestamp, describe_signal(s).replace('\n', " | "))
+                format!(
+                    "[{}] SIGNAL: {}\n",
+                    timestamp,
+                    describe_signal(s).replace('\n', " | ")
+                )
             }
             NotificationKind::System(s) => {
                 format!("[{}] SYSTEM: {}\n", timestamp, s)
@@ -113,7 +117,11 @@ mod tests {
 
     fn next_temp_file() -> PathBuf {
         let id = FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("test_file_logger_{}_{}.log", std::process::id(), id))
+        std::env::temp_dir().join(format!(
+            "test_file_logger_{}_{}.log",
+            std::process::id(),
+            id
+        ))
     }
 
     #[tokio::test]

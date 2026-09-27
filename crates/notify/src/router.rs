@@ -474,8 +474,8 @@ mod tests {
     #[tokio::test]
     async fn multi_pair_signals_do_not_suppress_each_other() {
         use bot_core::market::{Pair, TradeRecommendation};
-        use signal::engine::{Signal, SignalReason};
         use rust_decimal::Decimal;
+        use signal::engine::{Signal, SignalReason};
 
         let spy = SpyNotifier::new(Channel::Telegram);
         let clock = TestClock::at(ts(100));
@@ -510,7 +510,11 @@ mod tests {
 
         // Simultaneous BTC signal must NOT be suppressed by ETH signal
         router.route(&signal_btc).await;
-        assert_eq!(spy.calls().len(), 2, "BTC signal must not be suppressed by ETH signal");
+        assert_eq!(
+            spy.calls().len(),
+            2,
+            "BTC signal must not be suppressed by ETH signal"
+        );
     }
 
     #[tokio::test]
@@ -564,6 +568,9 @@ mod tests {
         // instead of having its entire history erased.
         clock.set(ts(130));
         let res3 = router.route(&notif).await;
-        assert!(res3.is_empty(), "Notification must be deduped against historical t=100 timestamp");
+        assert!(
+            res3.is_empty(),
+            "Notification must be deduped against historical t=100 timestamp"
+        );
     }
 }

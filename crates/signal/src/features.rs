@@ -15,8 +15,15 @@ use crate::engine::{calculate_macd, calculate_rsi};
 pub const AI_LOOKBACK_BARS: usize = 64;
 
 /// Column names, in [`ai_features`] order; the training export writes these.
-pub const AI_FEATURE_NAMES: [&str; 7] =
-    ["ret_1", "ret_5", "ret_15", "ret_30", "volatility_30", "rsi_14", "macd_hist_pct"];
+pub const AI_FEATURE_NAMES: [&str; 7] = [
+    "ret_1",
+    "ret_5",
+    "ret_15",
+    "ret_30",
+    "volatility_30",
+    "rsi_14",
+    "macd_hist_pct",
+];
 
 /// Computes the model's input vector from the latest closed bars.
 ///
@@ -40,10 +47,17 @@ pub fn ai_features(closes: &[Decimal]) -> Option<[f64; 7]> {
     let last = *window.last()?;
     let ret = |bars: usize| last / window[window.len() - 1 - bars] - Decimal::ONE;
 
-    let one_bar: Vec<Decimal> = window[window.len() - 31..].windows(2).map(|w| w[1] / w[0] - Decimal::ONE).collect();
+    let one_bar: Vec<Decimal> = window[window.len() - 31..]
+        .windows(2)
+        .map(|w| w[1] / w[0] - Decimal::ONE)
+        .collect();
     let n = Decimal::from(one_bar.len());
     let mean = one_bar.iter().sum::<Decimal>() / n;
-    let variance = one_bar.iter().map(|r| (r - mean) * (r - mean)).sum::<Decimal>() / n;
+    let variance = one_bar
+        .iter()
+        .map(|r| (r - mean) * (r - mean))
+        .sum::<Decimal>()
+        / n;
 
     let rsi = calculate_rsi(window, 14)? / Decimal::ONE_HUNDRED;
     let (macd, signal) = calculate_macd(window, 12, 26, 9)?;
@@ -82,7 +96,10 @@ mod tests {
 
     #[test]
     fn flat_market_has_no_returns_no_volatility_and_neutral_rsi() {
-        assert_eq!(ai_features(&vec![dec!(100); AI_LOOKBACK_BARS]), Some([0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0]));
+        assert_eq!(
+            ai_features(&vec![dec!(100); AI_LOOKBACK_BARS]),
+            Some([0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0])
+        );
     }
 
     #[test]
@@ -100,14 +117,22 @@ mod tests {
 
     #[test]
     fn accelerating_rise_has_positive_macd_histogram() {
-        let closes: Vec<Decimal> = (0..AI_LOOKBACK_BARS as i64).map(|i| dec!(100) + Decimal::from(i * i) / dec!(10)).collect();
+        let closes: Vec<Decimal> = (0..AI_LOOKBACK_BARS as i64)
+            .map(|i| dec!(100) + Decimal::from(i * i) / dec!(10))
+            .collect();
         let f = ai_features(&closes).unwrap();
-        assert!(f[6] > 0.0, "histogram {} should be positive while momentum grows", f[6]);
+        assert!(
+            f[6] > 0.0,
+            "histogram {} should be positive while momentum grows",
+            f[6]
+        );
     }
 
     #[test]
     fn bars_older_than_the_lookback_do_not_matter() {
-        let recent: Vec<Decimal> = (0..AI_LOOKBACK_BARS as i64).map(|i| dec!(2000) + Decimal::from(i % 7)).collect();
+        let recent: Vec<Decimal> = (0..AI_LOOKBACK_BARS as i64)
+            .map(|i| dec!(2000) + Decimal::from(i % 7))
+            .collect();
         let mut longer = vec![dec!(1), dec!(5000), dec!(3)];
         longer.extend(&recent);
         let expected = ai_features(&recent);

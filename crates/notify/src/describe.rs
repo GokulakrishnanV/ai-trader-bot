@@ -34,7 +34,11 @@ pub fn describe_signal(signal: &Signal) -> String {
 fn explain(signal: &Signal) -> String {
     let is_buy = signal.recommendation == TradeRecommendation::Buy;
     match signal.reason {
-        SignalReason::Momentum { rsi, macd_histogram, rsi_threshold } => {
+        SignalReason::Momentum {
+            rsi,
+            macd_histogram,
+            rsi_threshold,
+        } => {
             let (zone, direction) = if is_buy {
                 (format!("oversold (below {rsi_threshold})"), "up")
             } else {
@@ -46,8 +50,16 @@ fn explain(signal: &Signal) -> String {
                 signed(display_price(macd_histogram))
             )
         }
-        SignalReason::TwapDeviation { twap, deviation_pct, span } => {
-            let side = if deviation_pct.is_sign_negative() { "below" } else { "above" };
+        SignalReason::TwapDeviation {
+            twap,
+            deviation_pct,
+            span,
+        } => {
+            let side = if deviation_pct.is_sign_negative() {
+                "below"
+            } else {
+                "above"
+            };
             format!(
                 "price is {}% {side} its {} average of {}.",
                 deviation_pct.abs().normalize(),
@@ -108,7 +120,11 @@ mod tests {
     fn momentum_buy_explains_oversold_and_rising_momentum() {
         let text = describe_signal(&signal(
             TradeRecommendation::Buy,
-            SignalReason::Momentum { rsi: dec!(27.4321), macd_histogram: dec!(0.82), rsi_threshold: 30 },
+            SignalReason::Momentum {
+                rsi: dec!(27.4321),
+                macd_histogram: dec!(0.82),
+                rsi_threshold: 30,
+            },
         ));
         assert_eq!(
             text,
@@ -121,7 +137,11 @@ mod tests {
     fn momentum_sell_explains_overbought_and_falling_momentum() {
         let text = describe_signal(&signal(
             TradeRecommendation::Sell,
-            SignalReason::Momentum { rsi: dec!(74.06), macd_histogram: dec!(-0.5100), rsi_threshold: 70 },
+            SignalReason::Momentum {
+                rsi: dec!(74.06),
+                macd_histogram: dec!(-0.5100),
+                rsi_threshold: 70,
+            },
         ));
         assert_eq!(
             text,
@@ -151,7 +171,9 @@ mod tests {
     fn model_explains_probability() {
         let text = describe_signal(&signal(
             TradeRecommendation::Buy,
-            SignalReason::Model { prob_up: Some(dec!(0.7234)) },
+            SignalReason::Model {
+                prob_up: Some(dec!(0.7234)),
+            },
         ));
         assert_eq!(
             text,

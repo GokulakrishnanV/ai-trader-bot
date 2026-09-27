@@ -66,7 +66,9 @@ pub fn fees_paid(trades: &[PaperTrade], fee: Decimal) -> Decimal {
         .iter()
         .map(|t| match t.action {
             TradeAction::Buy => quote_spent(t, fee) * fee,
-            TradeAction::Sell | TradeAction::StopLossSell | TradeAction::DrawdownSell => t.amount * t.price * fee,
+            TradeAction::Sell | TradeAction::StopLossSell | TradeAction::DrawdownSell => {
+                t.amount * t.price * fee
+            }
         })
         .sum()
 }
@@ -102,7 +104,11 @@ pub fn annualized_sharpe(hourly_equity: &[Decimal]) -> Option<Decimal> {
     let n = Decimal::from(returns.len());
     let mean = returns.iter().sum::<Decimal>() / n;
     // Sample variance (n − 1): the returns are a sample of the strategy's behaviour.
-    let variance = returns.iter().map(|r| (r - mean) * (r - mean)).sum::<Decimal>() / (n - Decimal::ONE);
+    let variance = returns
+        .iter()
+        .map(|r| (r - mean) * (r - mean))
+        .sum::<Decimal>()
+        / (n - Decimal::ONE);
     let stdev = variance.sqrt()?;
     if stdev.is_zero() {
         return None;
@@ -171,7 +177,10 @@ mod tests {
 
     #[test]
     fn buy_and_hold_pays_one_fee() {
-        assert_eq!(buy_and_hold_return_pct(dec!(2000), dec!(2200), dec!(0.003)), dec!(9.67));
+        assert_eq!(
+            buy_and_hold_return_pct(dec!(2000), dec!(2200), dec!(0.003)),
+            dec!(9.67)
+        );
     }
 
     #[test]

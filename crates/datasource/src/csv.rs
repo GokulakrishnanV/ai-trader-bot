@@ -1,4 +1,4 @@
-use crate::source::{MarketDataSource, TickStream, DataError};
+use crate::source::{DataError, MarketDataSource, TickStream};
 use bot_core::clock::Timestamp;
 use bot_core::market::{Pair, Tick};
 use chrono::{TimeZone, Utc};
@@ -41,33 +41,38 @@ impl MarketDataSource for CsvMarketDataSource {
         if pairs.is_empty() {
             return Ok(Box::pin(stream::empty()));
         }
-        
+
         let filepath = self.filepath.clone();
         let pair = pairs[0].clone();
 
-        let ticks = tokio::task::spawn_blocking(move || -> Result<Vec<Result<Tick, DataError>>, DataError> {
-            let file = File::open(&filepath).map_err(|e| DataError::Transport(e.to_string()))?;
-            let mut rdr = csv::Reader::from_reader(file);
-            
-            let mut ticks = Vec::new();
-            for result in rdr.deserialize() {
-                let record: CsvTick = result.map_err(|e| DataError::Transport(e.to_string()))?;
-                
-                let dt = Utc.timestamp_opt(record.timestamp, 0)
-                    .single()
-                    .ok_or_else(|| DataError::Transport("Invalid timestamp".to_string()))?;
-                
-                ticks.push(Ok(Tick {
-                    pair: pair.clone(),
-                    price: record.price,
-                    ts: Timestamp::from_utc(dt),
-                }));
-            }
-            Ok(ticks)
-        })
+        let ticks = tokio::task::spawn_blocking(
+            move || -> Result<Vec<Result<Tick, DataError>>, DataError> {
+                let file =
+                    File::open(&filepath).map_err(|e| DataError::Transport(e.to_string()))?;
+                let mut rdr = csv::Reader::from_reader(file);
+
+                let mut ticks = Vec::new();
+                for result in rdr.deserialize() {
+                    let record: CsvTick =
+                        result.map_err(|e| DataError::Transport(e.to_string()))?;
+
+                    let dt = Utc
+                        .timestamp_opt(record.timestamp, 0)
+                        .single()
+                        .ok_or_else(|| DataError::Transport("Invalid timestamp".to_string()))?;
+
+                    ticks.push(Ok(Tick {
+                        pair: pair.clone(),
+                        price: record.price,
+                        ts: Timestamp::from_utc(dt),
+                    }));
+                }
+                Ok(ticks)
+            },
+        )
         .await
         .map_err(|e| DataError::Transport(format!("spawn_blocking error: {}", e)))??;
-        
+
         // Return a stream that yields these ticks immediately
         let stream = stream::iter(ticks);
         Ok(Box::pin(stream))

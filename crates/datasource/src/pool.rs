@@ -29,7 +29,9 @@ pub enum PoolError {
     #[error("pair {0:?} must be BASE/QUOTE, e.g. \"WETH/USDC\"")]
     MalformedPair(String),
     /// The pool's tokens are not the configured pair's tokens.
-    #[error("pool {pool} holds {token0}/{token1} (token0/token1), which does not match pair {pair:?}")]
+    #[error(
+        "pool {pool} holds {token0}/{token1} (token0/token1), which does not match pair {pair:?}"
+    )]
     PairMismatch {
         /// The pool contract address.
         pool: Address,
@@ -150,7 +152,11 @@ impl<P: Provider> AlloyPoolInspector<P> {
         let token = IERC20Metadata::new(address, &self.provider);
         let symbol = token.symbol().call().await.map_err(transport)?;
         let decimals = token.decimals().call().await.map_err(transport)?;
-        Ok(TokenInfo { address, symbol, decimals })
+        Ok(TokenInfo {
+            address,
+            symbol,
+            decimals,
+        })
     }
 }
 
@@ -160,7 +166,10 @@ impl<P: Provider> PoolInspector for AlloyPoolInspector<P> {
         let contract = IUniswapV3PoolTokens::new(pool, &self.provider);
         let token0 = contract.token0().call().await.map_err(transport)?;
         let token1 = contract.token1().call().await.map_err(transport)?;
-        Ok((self.token_info(token0).await?, self.token_info(token1).await?))
+        Ok((
+            self.token_info(token0).await?,
+            self.token_info(token1).await?,
+        ))
     }
 }
 
@@ -196,7 +205,12 @@ mod tests {
         let meta = resolve_pool_metadata(POOL, &Pair::new("WETH/USDC"), &weth(), &usdc()).unwrap();
         assert_eq!(
             meta,
-            PoolMetadata { address: POOL, base_decimals: 18, quote_decimals: 6, is_token0_base: true }
+            PoolMetadata {
+                address: POOL,
+                base_decimals: 18,
+                quote_decimals: 6,
+                is_token0_base: true
+            }
         );
     }
 
@@ -205,7 +219,12 @@ mod tests {
         let meta = resolve_pool_metadata(POOL, &Pair::new("WETH/USDC"), &usdc(), &weth()).unwrap();
         assert_eq!(
             meta,
-            PoolMetadata { address: POOL, base_decimals: 18, quote_decimals: 6, is_token0_base: false }
+            PoolMetadata {
+                address: POOL,
+                base_decimals: 18,
+                quote_decimals: 6,
+                is_token0_base: false
+            }
         );
     }
 
@@ -217,8 +236,12 @@ mod tests {
 
     #[test]
     fn pool_holding_other_tokens_is_rejected_with_its_symbols() {
-        let bridged = TokenInfo { symbol: "USDC.e".into(), ..usdc() };
-        let err = resolve_pool_metadata(POOL, &Pair::new("WETH/USDC"), &weth(), &bridged).unwrap_err();
+        let bridged = TokenInfo {
+            symbol: "USDC.e".into(),
+            ..usdc()
+        };
+        let err =
+            resolve_pool_metadata(POOL, &Pair::new("WETH/USDC"), &weth(), &bridged).unwrap_err();
         assert!(matches!(
             &err,
             PoolError::PairMismatch { token0, token1, .. } if token0 == "WETH" && token1 == "USDC.e"
@@ -228,7 +251,8 @@ mod tests {
 
     #[test]
     fn same_symbol_for_base_and_quote_is_rejected() {
-        let err = resolve_pool_metadata(POOL, &Pair::new("WETH/WETH"), &weth(), &usdc()).unwrap_err();
+        let err =
+            resolve_pool_metadata(POOL, &Pair::new("WETH/WETH"), &weth(), &usdc()).unwrap_err();
         assert!(matches!(err, PoolError::PairMismatch { .. }));
     }
 
@@ -236,7 +260,10 @@ mod tests {
     fn malformed_pair_is_rejected() {
         for bad in ["WETHUSDC", "WETH/", "/USDC", "A/B/C"] {
             let err = resolve_pool_metadata(POOL, &Pair::new(bad), &weth(), &usdc()).unwrap_err();
-            assert!(matches!(err, PoolError::MalformedPair(_)), "{bad} should be malformed");
+            assert!(
+                matches!(err, PoolError::MalformedPair(_)),
+                "{bad} should be malformed"
+            );
         }
     }
 
@@ -252,7 +279,9 @@ mod tests {
     #[tokio::test]
     async fn discover_resolves_tokens_read_from_chain() {
         let inspector = FakeInspector(Ok((usdc(), weth())));
-        let meta = discover_pool(&inspector, POOL, &Pair::new("WETH/USDC")).await.unwrap();
+        let meta = discover_pool(&inspector, POOL, &Pair::new("WETH/USDC"))
+            .await
+            .unwrap();
         assert!(!meta.is_token0_base);
         assert_eq!((meta.base_decimals, meta.quote_decimals), (18, 6));
     }
@@ -260,7 +289,9 @@ mod tests {
     #[tokio::test]
     async fn discover_propagates_chain_failures() {
         let inspector = FakeInspector(Err("rpc down".into()));
-        let err = discover_pool(&inspector, POOL, &Pair::new("WETH/USDC")).await.unwrap_err();
+        let err = discover_pool(&inspector, POOL, &Pair::new("WETH/USDC"))
+            .await
+            .unwrap_err();
         assert!(matches!(err, PoolError::Transport(msg) if msg == "rpc down"));
     }
 }

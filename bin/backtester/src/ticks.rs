@@ -39,7 +39,11 @@ pub fn parse_archive_csv(reader: impl Read, pair: &Pair, multiplier: Decimal) ->
                 let price = parse_price(&record[1])?
                     .checked_mul(multiplier)
                     .context("price overflows after scaling")?;
-                Ok(Tick { pair: pair.clone(), price, ts: parse_secs(&record[2])? })
+                Ok(Tick {
+                    pair: pair.clone(),
+                    price,
+                    ts: parse_secs(&record[2])?,
+                })
             };
             parse().with_context(|| format!("line {line}"))
         })
@@ -54,11 +58,17 @@ fn parse_price(text: &str) -> Result<Decimal> {
 }
 
 fn parse_secs(text: &str) -> Result<Timestamp> {
-    from_unix_secs(text.parse().with_context(|| format!("timestamp {text:?} is not an integer"))?)
+    from_unix_secs(
+        text.parse()
+            .with_context(|| format!("timestamp {text:?} is not an integer"))?,
+    )
 }
 
 fn from_unix_secs(secs: i64) -> Result<Timestamp> {
-    let utc = Utc.timestamp_opt(secs, 0).single().with_context(|| format!("timestamp {secs} out of range"))?;
+    let utc = Utc
+        .timestamp_opt(secs, 0)
+        .single()
+        .with_context(|| format!("timestamp {secs} out of range"))?;
     Ok(Timestamp::from_utc(utc))
 }
 
@@ -73,7 +83,8 @@ fn from_unix_secs(secs: i64) -> Result<Timestamp> {
 pub fn load_archives(paths: &[PathBuf], pair: &Pair, multiplier: Decimal) -> Result<Vec<Tick>> {
     let mut ticks = Vec::new();
     for file in expand_paths(paths)? {
-        let handle = std::fs::File::open(&file).with_context(|| format!("opening {}", file.display()))?;
+        let handle =
+            std::fs::File::open(&file).with_context(|| format!("opening {}", file.display()))?;
         let parsed = if file.extension().is_some_and(|e| e == "gz") {
             parse_archive_csv(flate2::read::GzDecoder::new(handle), pair, multiplier)
         } else {
@@ -103,7 +114,10 @@ fn expand_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 }
 
 fn is_archive(path: &Path) -> bool {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
     // "._*" files are macOS resource forks copied alongside real archives.
     !name.starts_with("._") && (name.ends_with(".csv.gz") || name.ends_with(".csv"))
 }
@@ -119,13 +133,20 @@ pub async fn load_db_ticks(db_url: &str, pair: &Pair, multiplier: Decimal) -> Re
         .connect(db_url)
         .await
         .with_context(|| format!("opening {db_url}"))?;
-    let rows: Vec<(String, i64)> = sqlx::query_as("SELECT price, timestamp_secs FROM ticks ORDER BY timestamp_secs, id")
-        .fetch_all(&pool)
-        .await?;
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT price, timestamp_secs FROM ticks ORDER BY timestamp_secs, id")
+            .fetch_all(&pool)
+            .await?;
     rows.into_iter()
         .map(|(price, secs)| {
-            let price = parse_price(&price)?.checked_mul(multiplier).context("price overflows after scaling")?;
-            Ok(Tick { pair: pair.clone(), price, ts: from_unix_secs(secs)? })
+            let price = parse_price(&price)?
+                .checked_mul(multiplier)
+                .context("price overflows after scaling")?;
+            Ok(Tick {
+                pair: pair.clone(),
+                price,
+                ts: from_unix_secs(secs)?,
+            })
         })
         .collect()
 }
@@ -148,23 +169,45 @@ pub async fn load_db_ticks(db_url: &str, pair: &Pair, multiplier: Decimal) -> Re
 /// If a row has fewer than 5 fields or a field does not parse; names the line.
 pub fn parse_binance_klines(reader: impl Read, pair: &Pair) -> Result<Vec<Tick>> {
     let mut ticks = Vec::new();
-    let mut csv = csv::ReaderBuilder::new().has_headers(false).flexible(true).from_reader(reader);
+    let mut csv = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(reader);
     for (i, record) in csv.records().enumerate() {
         let parse = || -> Result<[(i64, Decimal); 4]> {
             let record = record?;
             if record.len() < 5 {
                 bail!("expected at least 5 fields, found {}", record.len());
             }
-            let open_time: i64 = record[0].parse().with_context(|| format!("open_time {:?}", &record[0]))?;
+            let open_time: i64 = record[0]
+                .parse()
+                .with_context(|| format!("open_time {:?}", &record[0]))?;
             // Binance switched spot files from milliseconds to microseconds in 2025.
-            let t0 = if open_time >= 100_000_000_000_000 { open_time / 1_000_000 } else { open_time / 1_000 };
+            let t0 = if open_time >= 100_000_000_000_000 {
+                open_time / 1_000_000
+            } else {
+                open_time / 1_000
+            };
             let [open, high, low, close] = [1, 2, 3, 4].map(|i| parse_price(&record[i]));
             let (open, high, low, close) = (open?, high?, low?, close?);
-            let (second, third) = if close >= open { (low, high) } else { (high, low) };
-            Ok([(t0, open), (t0 + 20, second), (t0 + 40, third), (t0 + 59, close)])
+            let (second, third) = if close >= open {
+                (low, high)
+            } else {
+                (high, low)
+            };
+            Ok([
+                (t0, open),
+                (t0 + 20, second),
+                (t0 + 40, third),
+                (t0 + 59, close),
+            ])
         };
         for (secs, price) in parse().with_context(|| format!("line {}", i + 1))? {
-            ticks.push(Tick { pair: pair.clone(), price, ts: from_unix_secs(secs)? });
+            ticks.push(Tick {
+                pair: pair.clone(),
+                price,
+                ts: from_unix_secs(secs)?,
+            });
         }
     }
     Ok(ticks)
@@ -177,8 +220,12 @@ pub fn parse_binance_klines(reader: impl Read, pair: &Pair) -> Result<Vec<Tick>>
 pub fn load_klines(paths: &[PathBuf], pair: &Pair) -> Result<Vec<Tick>> {
     let mut ticks = Vec::new();
     for file in expand_paths(paths)? {
-        let handle = std::fs::File::open(&file).with_context(|| format!("opening {}", file.display()))?;
-        ticks.extend(parse_binance_klines(handle, pair).with_context(|| format!("reading {}", file.display()))?);
+        let handle =
+            std::fs::File::open(&file).with_context(|| format!("opening {}", file.display()))?;
+        ticks.extend(
+            parse_binance_klines(handle, pair)
+                .with_context(|| format!("reading {}", file.display()))?,
+        );
     }
     Ok(ticks)
 }
@@ -187,7 +234,10 @@ pub fn load_klines(paths: &[PathBuf], pair: &Pair) -> Result<Vec<Tick>> {
 /// which appear where archive files and the live database overlap.
 pub fn merge_ticks(ticks: Vec<Tick>) -> Vec<Tick> {
     let mut seen = std::collections::HashSet::new();
-    let mut unique: Vec<Tick> = ticks.into_iter().filter(|t| seen.insert((t.ts.timestamp(), t.price))).collect();
+    let mut unique: Vec<Tick> = ticks
+        .into_iter()
+        .filter(|t| seen.insert((t.ts.timestamp(), t.price)))
+        .collect();
     // Stable sort: ticks within the same second keep their recorded order, so
     // a bar's close is the last price seen, not the highest.
     unique.sort_by_key(|t| t.ts);
@@ -204,7 +254,11 @@ mod tests {
     }
 
     fn tick(price: Decimal, secs: i64) -> Tick {
-        Tick { pair: Pair::new("WETH/USDC"), price, ts: at(secs) }
+        Tick {
+            pair: Pair::new("WETH/USDC"),
+            price,
+            ts: at(secs),
+        }
     }
 
     #[test]
@@ -212,14 +266,19 @@ mod tests {
         let csv = "pair,price,timestamp_secs\n\
                    TOKEN0/TOKEN1,0.000000002458,1788062714\n\
                    TOKEN0/TOKEN1,2.4591e-9,1788062720\n";
-        let ticks = parse_archive_csv(csv.as_bytes(), &Pair::new("WETH/USDC"), dec!(1000000000000)).unwrap();
-        assert_eq!(ticks, vec![tick(dec!(2458), 1788062714), tick(dec!(2459.1), 1788062720)]);
+        let ticks = parse_archive_csv(csv.as_bytes(), &Pair::new("WETH/USDC"), dec!(1000000000000))
+            .unwrap();
+        assert_eq!(
+            ticks,
+            vec![tick(dec!(2458), 1788062714), tick(dec!(2459.1), 1788062720)]
+        );
     }
 
     #[test]
     fn bad_rows_are_reported_with_their_line() {
         let csv = "pair,price,timestamp_secs\nWETH/USDC,2000,1\nWETH/USDC,oops,2\n";
-        let err = parse_archive_csv(csv.as_bytes(), &Pair::new("WETH/USDC"), Decimal::ONE).unwrap_err();
+        let err =
+            parse_archive_csv(csv.as_bytes(), &Pair::new("WETH/USDC"), Decimal::ONE).unwrap_err();
         assert!(format!("{err:#}").contains("line 3"), "error was: {err:#}");
     }
 
@@ -231,7 +290,10 @@ mod tests {
             tick(dec!(1), 10),
             tick(dec!(2), 10),
         ]);
-        assert_eq!(merged, vec![tick(dec!(1), 10), tick(dec!(2), 10), tick(dec!(3), 30)]);
+        assert_eq!(
+            merged,
+            vec![tick(dec!(1), 10), tick(dec!(2), 10), tick(dec!(3), 30)]
+        );
     }
 
     #[test]
@@ -242,7 +304,12 @@ mod tests {
         let t0 = 1_785_542_400;
         assert_eq!(
             ticks,
-            vec![tick(dec!(100), t0), tick(dec!(95), t0 + 20), tick(dec!(110), t0 + 40), tick(dec!(105), t0 + 59)]
+            vec![
+                tick(dec!(100), t0),
+                tick(dec!(95), t0 + 20),
+                tick(dec!(110), t0 + 40),
+                tick(dec!(105), t0 + 59)
+            ]
         );
     }
 
@@ -253,7 +320,12 @@ mod tests {
         let t0 = 1_704_067_200;
         assert_eq!(
             ticks,
-            vec![tick(dec!(100), t0), tick(dec!(104), t0 + 20), tick(dec!(90), t0 + 40), tick(dec!(92), t0 + 59)]
+            vec![
+                tick(dec!(100), t0),
+                tick(dec!(104), t0 + 20),
+                tick(dec!(90), t0 + 40),
+                tick(dec!(92), t0 + 59)
+            ]
         );
     }
 

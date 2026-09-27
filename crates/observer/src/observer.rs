@@ -1,18 +1,18 @@
 use bot_core::clock::Clock;
-use bot_core::market::{MarketWindow, Pair, PricePoint, Tick};
 use bot_core::clock::Timestamp;
+use bot_core::market::{MarketWindow, Pair, PricePoint, Tick};
 use chrono::{TimeZone, Utc};
 use datasource::MarketDataSource;
+use executor::paper::{ExecutionError, Executor};
 use futures::StreamExt;
 use notify::notifier::{Notification, NotificationKind, Severity};
 use notify::router::NotificationRouter;
-use signal::engine::SignalEngine;
-use executor::paper::{ExecutionError, Executor};
-use thiserror::Error;
-use std::collections::HashMap;
 use rust_decimal::Decimal;
-use sqlx::{sqlite::SqlitePoolOptions, SqlitePool, Row};
+use signal::engine::SignalEngine;
+use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
+use std::collections::HashMap;
 use std::str::FromStr;
+use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ObserverError {
@@ -59,12 +59,13 @@ async fn flush_batch(pool: &SqlitePool, batch: &mut Vec<Tick>) {
         let pair_str = &tick.pair.0;
         let price_str = tick.price.to_string();
         let ts_secs = tick.ts.timestamp();
-        if let Err(e) = sqlx::query("INSERT INTO ticks (pair, price, timestamp_secs) VALUES (?, ?, ?)")
-            .bind(pair_str)
-            .bind(price_str)
-            .bind(ts_secs)
-            .execute(&mut *tx)
-            .await
+        if let Err(e) =
+            sqlx::query("INSERT INTO ticks (pair, price, timestamp_secs) VALUES (?, ?, ?)")
+                .bind(pair_str)
+                .bind(price_str)
+                .bind(ts_secs)
+                .execute(&mut *tx)
+                .await
         {
             tracing::error!("Failed to insert tick in batch: {}", e);
             commit_failed = true;
@@ -72,11 +73,10 @@ async fn flush_batch(pool: &SqlitePool, batch: &mut Vec<Tick>) {
         }
     }
 
-    if !commit_failed
-        && let Err(e) = tx.commit().await {
-            tracing::error!("Failed to commit SQLite tick batch: {}", e);
-            commit_failed = true;
-        }
+    if !commit_failed && let Err(e) = tx.commit().await {
+        tracing::error!("Failed to commit SQLite tick batch: {}", e);
+        commit_failed = true;
+    }
 
     if commit_failed {
         tracing::warn!("Batch commit failed; retaining uncommitted ticks for retry");
@@ -84,7 +84,10 @@ async fn flush_batch(pool: &SqlitePool, batch: &mut Vec<Tick>) {
         if batch.len() > 5000 {
             let overflow = batch.len() - 5000;
             batch.drain(0..overflow);
-            tracing::error!("Dropped {} oldest unpersisted ticks to prevent unbounded memory leak", overflow);
+            tracing::error!(
+                "Dropped {} oldest unpersisted ticks to prevent unbounded memory leak",
+                overflow
+            );
         }
     }
 }
@@ -133,7 +136,7 @@ where
                 price TEXT NOT NULL,
                 timestamp_secs INTEGER NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_ticks_pair_ts ON ticks(pair, timestamp_secs);"
+            CREATE INDEX IF NOT EXISTS idx_ticks_pair_ts ON ticks(pair, timestamp_secs);",
         )
         .execute(&pool)
         .await?;
@@ -143,7 +146,7 @@ where
         let rows = sqlx::query(
             "SELECT pair, price, timestamp_secs FROM ticks 
              WHERE timestamp_secs >= ? 
-             ORDER BY timestamp_secs ASC"
+             ORDER BY timestamp_secs ASC",
         )
         .bind(cutoff_secs)
         .fetch_all(&pool)
@@ -156,19 +159,20 @@ where
             let ts_secs: i64 = row.get("timestamp_secs");
 
             if let Ok(price) = Decimal::from_str(&price_str)
-                && let Some(utc_dt) = Utc.timestamp_opt(ts_secs, 0).single() {
-                    let point = PricePoint {
-                        price,
-                        ts: Timestamp::from_utc(utc_dt),
-                    };
-                    buffers.entry(Pair::new(pair_str)).or_default().push(point);
-                }
+                && let Some(utc_dt) = Utc.timestamp_opt(ts_secs, 0).single()
+            {
+                let point = PricePoint {
+                    price,
+                    ts: Timestamp::from_utc(utc_dt),
+                };
+                buffers.entry(Pair::new(pair_str)).or_default().push(point);
+            }
         }
 
         // Setup background batch write channel with bounded capacity
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Tick>(10_000);
         let pool_clone = pool.clone();
-        
+
         let worker_handle = tokio::spawn(async move {
             let mut batch = Vec::with_capacity(100);
             let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(50));
@@ -238,7 +242,8 @@ where
             pair_buffer.drain(0..cutoff_idx);
         }
         let history_slice = if cutoff_idx > 0 && cutoff_idx < pair_buffer.len() {
-            let active_cutoff = pair_buffer.partition_point(|p| current.ts - p.ts > self.max_window);
+            let active_cutoff =
+                pair_buffer.partition_point(|p| current.ts - p.ts > self.max_window);
             &pair_buffer[active_cutoff..]
         } else {
             pair_buffer.as_slice()
@@ -246,9 +251,12 @@ where
 
         // Persist to SQLite asynchronously via bounded channel (0ms latency to trading execution)
         if let Some(ref tx) = self.db_tx
-            && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(tick.clone()) {
-                tracing::warn!("Observer persistence channel full (10,000 capacity); dropping tick from SQLite write queue");
-            }
+            && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(tick.clone())
+        {
+            tracing::warn!(
+                "Observer persistence channel full (10,000 capacity); dropping tick from SQLite write queue"
+            );
+        }
 
         let window = MarketWindow {
             pair: tick.pair.clone(),
@@ -266,12 +274,14 @@ where
                 kind: NotificationKind::Signal(signal.clone()),
             };
             let _ = self.router.route(&notification).await;
-            
+
             match self.executor.execute(&signal).await {
                 Ok(()) => {}
                 // Expected, not failures: a Buy while already fully in the base asset,
                 // a Sell with nothing to sell, or any signal after a drawdown freeze.
-                Err(e @ (ExecutionError::InsufficientFunds(_) | ExecutionError::TradingFrozen(_))) => {
+                Err(
+                    e @ (ExecutionError::InsufficientFunds(_) | ExecutionError::TradingFrozen(_)),
+                ) => {
                     tracing::info!(pair = %signal.pair.0, recommendation = ?signal.recommendation, "Signal skipped: {e}");
                 }
                 Err(e) => tracing::error!("Executor failed to execute signal: {:?}", e),

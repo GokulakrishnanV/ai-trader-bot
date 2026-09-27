@@ -1,8 +1,8 @@
 //! Strongly-typed configuration for the trading bot daemon with credential masking.
 
 use clap::Parser;
-pub use secrecy::{ExposeSecret, SecretString};
 use rust_decimal::Decimal;
+pub use secrecy::{ExposeSecret, SecretString};
 use std::fmt;
 
 /// Parses a string slice into a zeroizing [`SecretString`].
@@ -197,9 +197,15 @@ mod tests {
         };
 
         let debug_output = format!("{:?}", config);
-        assert!(!debug_output.contains(secret_key), "Secret API key was leaked in Debug output!");
+        assert!(
+            !debug_output.contains(secret_key),
+            "Secret API key was leaked in Debug output!"
+        );
         assert!(debug_output.contains("[REDACTED_KEY]"));
-        assert!(!debug_output.contains("123456789"), "Secret chat ID was leaked in Debug output!");
+        assert!(
+            !debug_output.contains("123456789"),
+            "Secret chat ID was leaked in Debug output!"
+        );
         assert!(debug_output.contains("[REDACTED_CHAT_ID]"));
     }
 
@@ -207,7 +213,10 @@ mod tests {
     fn test_bot_config_debug_redacts_query_and_nested_paths() {
         let secret_key = "nested-path-key-12345";
         let secret_query = "auth_token=super_secret_query_val";
-        let raw_url = format!("wss://arb-mainnet.g.alchemy.com/v2/{}/ws?{}", secret_key, secret_query);
+        let raw_url = format!(
+            "wss://arb-mainnet.g.alchemy.com/v2/{}/ws?{}",
+            secret_key, secret_query
+        );
         let config = BotConfig {
             rpc_url: SecretString::new(raw_url),
             secrets_file: "secrets.age".into(),
@@ -234,8 +243,14 @@ mod tests {
         };
 
         let debug_output = format!("{:?}", config);
-        assert!(!debug_output.contains(secret_key), "Secret nested key leaked!");
-        assert!(!debug_output.contains("super_secret_query_val"), "Secret query parameter leaked!");
+        assert!(
+            !debug_output.contains(secret_key),
+            "Secret nested key leaked!"
+        );
+        assert!(
+            !debug_output.contains("super_secret_query_val"),
+            "Secret query parameter leaked!"
+        );
         assert!(debug_output.contains("wss://arb-mainnet.g.alchemy.com/[REDACTED_KEY]"));
     }
 }
