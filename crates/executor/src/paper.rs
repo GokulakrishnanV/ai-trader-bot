@@ -1,4 +1,5 @@
-use bot_core::clock::{Clock, SystemClock};
+use bot_core::clock::{Clock, SystemClock, Timestamp};
+use chrono::{TimeZone, Utc};
 use bot_core::market::TradeRecommendation;
 use rust_decimal::Decimal;
 use signal::engine::Signal;
@@ -20,6 +21,43 @@ pub enum ExecutionError {
     InvalidPrice(Decimal),
     #[error("Trading is frozen for pair {0}")]
     TradingFrozen(String),
+    #[error("Corrupt paper record: {0}")]
+    CorruptRecord(String),
+}
+
+/// A pair's paper holdings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Balances {
+    /// Base-asset holding, in base token units (e.g. WETH).
+    pub base: Decimal,
+    /// Quote-asset holding, in quote token units (e.g. USDC).
+    pub quote: Decimal,
+}
+
+/// Why a simulated fill happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TradeAction {
+    /// Signal-driven purchase of base with all quote.
+    Buy,
+    /// Signal-driven sale of all base.
+    Sell,
+    /// Forced sale: price fell below the stop-loss threshold.
+    StopLossSell,
+    /// Forced sale: equity fell below the drawdown limit; trading then freezes.
+    DrawdownSell,
+}
+
+/// One simulated fill from `paper_trades`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaperTrade {
+    /// Why the fill happened.
+    pub action: TradeAction,
+    /// Fill price, quote-per-base.
+    pub price: Decimal,
+    /// Base units received (buys, after fee) or sold (sells, before fee).
+    pub amount: Decimal,
+    /// UTC instant of the fill.
+    pub ts: Timestamp,
 }
 
 /// The order execution trait seam. Receives evaluated trading signals and manages risk on tick updates.
@@ -51,6 +89,7 @@ pub trait Executor: Send + Sync {
 }
 
 /// Simulated order execution engine operating on SQLite paper balances with automated risk management.
+#[derive(Clone)]
 pub struct PaperTrader<C: Clock = SystemClock> {
     pool: SqlitePool,
     fee_pct: Decimal,
@@ -265,6 +304,87 @@ impl<C: Clock> PaperTrader<C> {
 
         Ok(())
     }
+}
+
+impl<C: Clock> PaperTrader<C> {
+    /// The simulated fee charged on every fill, as a fraction (e.g. `0.003` = 0.3%).
+    pub fn fee_pct(&self) -> Decimal {
+        self.fee_pct
+    }
+
+    /// Replaces the default 0.3% per-fill fee, e.g. with the pool's fee tier.
+    ///
+    /// # Arguments
+    /// * `fee_pct` — fee as a fraction in `[0, 1)` (e.g. `0.0005` for a 0.05% pool).
+    ///
+    /// # Errors
+    /// [`ExecutionError::InvalidRiskParameter`] if `fee_pct` is outside `[0, 1)`.
+    pub fn with_fee_pct(mut self, fee_pct: Decimal) -> Result<Self, ExecutionError> {
+        if fee_pct < Decimal::ZERO || fee_pct >= Decimal::ONE {
+            return Err(ExecutionError::InvalidRiskParameter(format!(
+                "fee_pct must be a fraction in [0, 1), got {fee_pct}"
+            )));
+        }
+        self.fee_pct = fee_pct;
+        Ok(self)
+    }
+
+    /// Reads the current paper holdings for `pair`.
+    ///
+    /// # Errors
+    /// [`ExecutionError::Database`] if the pair has no balance row or the query fails;
+    /// [`ExecutionError::CorruptRecord`] if a stored balance is not a decimal.
+    pub async fn balances(&self, pair: &str) -> Result<Balances, ExecutionError> {
+        let row = sqlx::query("SELECT base_balance, quote_balance FROM portfolio_balances WHERE pair = ?")
+            .bind(pair)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(Balances {
+            base: parse_decimal(row.get("base_balance"))?,
+            quote: parse_decimal(row.get("quote_balance"))?,
+        })
+    }
+
+    /// Reads every simulated fill for `pair`, oldest first.
+    ///
+    /// # Errors
+    /// [`ExecutionError::Database`] if the query fails;
+    /// [`ExecutionError::CorruptRecord`] if a row has an unknown action, a
+    /// non-decimal price/amount, or an out-of-range timestamp.
+    pub async fn trades(&self, pair: &str) -> Result<Vec<PaperTrade>, ExecutionError> {
+        let rows = sqlx::query(
+            "SELECT action, price, amount, timestamp_secs FROM paper_trades WHERE pair = ? ORDER BY id",
+        )
+        .bind(pair)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let action = match row.get::<String, _>("action").as_str() {
+                    "BUY" => TradeAction::Buy,
+                    "SELL" => TradeAction::Sell,
+                    "EMERGENCY_SELL_STOPLOSS" => TradeAction::StopLossSell,
+                    "EMERGENCY_SELL_DRAWDOWN" => TradeAction::DrawdownSell,
+                    other => return Err(ExecutionError::CorruptRecord(format!("unknown action {other:?}"))),
+                };
+                let secs: i64 = row.get("timestamp_secs");
+                let ts = Utc
+                    .timestamp_opt(secs, 0)
+                    .single()
+                    .ok_or_else(|| ExecutionError::CorruptRecord(format!("timestamp {secs} out of range")))?;
+                Ok(PaperTrade {
+                    action,
+                    price: parse_decimal(row.get("price"))?,
+                    amount: parse_decimal(row.get("amount"))?,
+                    ts: Timestamp::from_utc(ts),
+                })
+            })
+            .collect()
+    }
+}
+
+fn parse_decimal(text: String) -> Result<Decimal, ExecutionError> {
+    Decimal::from_str(&text).map_err(|_| ExecutionError::CorruptRecord(format!("{text:?} is not a decimal")))
 }
 
 impl<C: Clock> Executor for PaperTrader<C> {
@@ -579,7 +699,7 @@ impl<C: Clock> Executor for PaperTrader<C> {
 mod tests {
     use super::*;
     use bot_core::clock::{FakeClock, Timestamp};
-    use bot_core::market::Pair;
+    use bot_core::market::{Pair, Tick};
     use chrono::{TimeZone, Utc};
     use rust_decimal_macros::dec;
     use sqlx::sqlite::SqlitePoolOptions;
@@ -991,5 +1111,75 @@ mod tests {
 
         assert_eq!(balances(&pool, "WETH/USDC").await, (dec!(0.0), dec!(10000.0)));
     }
-}
 
+    fn buy_at(price: Decimal) -> Signal {
+        Signal {
+            pair: Pair::new("WETH/USDC"),
+            price,
+            recommendation: TradeRecommendation::Buy,
+            reason: SignalReason::Model { prob_up: None },
+        }
+    }
+
+    #[tokio::test]
+    async fn balances_report_base_and_quote_holdings() {
+        let trader = PaperTrader::new(single_conn_memory_pool().await, dec!(2.0), dec!(10.0)).await.unwrap();
+        trader.execute(&buy_at(dec!(2000))).await.unwrap();
+
+        let b = trader.balances("WETH/USDC").await.unwrap();
+        // 10,000 USDC / 2,000 = 5 WETH, less the 0.3% fee.
+        assert_eq!(b, Balances { base: dec!(4.985), quote: dec!(0) });
+    }
+
+    #[tokio::test]
+    async fn trades_are_returned_oldest_first_with_typed_actions() {
+        let start = Timestamp::from_utc(Utc.timestamp_opt(1_700_000_000, 0).unwrap());
+        let trader = PaperTrader::new_with_clock(
+            single_conn_memory_pool().await,
+            dec!(2.0),
+            dec!(10.0),
+            FakeClock::new(start),
+        )
+        .await
+        .unwrap();
+        trader.execute(&buy_at(dec!(2000))).await.unwrap();
+        // A 5% drop breaches the 2% stop-loss and forces an emergency sell.
+        let tick = Tick { pair: Pair::new("WETH/USDC"), price: dec!(1900), ts: start };
+        trader.update_tick(&tick).await.unwrap();
+
+        let trades = trader.trades("WETH/USDC").await.unwrap();
+        assert_eq!(
+            trades,
+            vec![
+                PaperTrade { action: TradeAction::Buy, price: dec!(2000), amount: dec!(4.985), ts: start },
+                PaperTrade { action: TradeAction::StopLossSell, price: dec!(1900), amount: dec!(4.985), ts: start },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fee_pct_is_the_simulated_fraction_per_fill() {
+        let trader = PaperTrader::new(single_conn_memory_pool().await, dec!(2.0), dec!(10.0)).await.unwrap();
+        assert_eq!(trader.fee_pct(), dec!(0.003));
+    }
+
+    #[tokio::test]
+    async fn custom_fee_applies_to_fills() {
+        let trader = PaperTrader::new(single_conn_memory_pool().await, dec!(2.0), dec!(10.0))
+            .await
+            .unwrap()
+            .with_fee_pct(dec!(0.0005))
+            .unwrap();
+        trader.execute(&buy_at(dec!(2000))).await.unwrap();
+        // 10,000 / 2,000 = 5 WETH, less 0.05%.
+        assert_eq!(trader.balances("WETH/USDC").await.unwrap().base, dec!(4.9975));
+    }
+
+    #[tokio::test]
+    async fn fee_outside_zero_to_one_is_rejected() {
+        for bad in [dec!(-0.001), dec!(1), dec!(1.5)] {
+            let trader = PaperTrader::new(single_conn_memory_pool().await, dec!(2.0), dec!(10.0)).await.unwrap();
+            assert!(matches!(trader.with_fee_pct(bad), Err(ExecutionError::InvalidRiskParameter(_))), "{bad}");
+        }
+    }
+}

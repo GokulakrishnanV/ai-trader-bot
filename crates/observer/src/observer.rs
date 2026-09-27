@@ -7,7 +7,7 @@ use futures::StreamExt;
 use notify::notifier::{Notification, NotificationKind, Severity};
 use notify::router::NotificationRouter;
 use signal::engine::SignalEngine;
-use executor::paper::Executor;
+use executor::paper::{ExecutionError, Executor};
 use thiserror::Error;
 use std::collections::HashMap;
 use rust_decimal::Decimal;
@@ -174,23 +174,25 @@ where
             let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(50));
             loop {
                 tokio::select! {
-                    Some(tick) = rx.recv() => {
-                        batch.push(tick);
-                        if batch.len() >= 100 {
-                            flush_batch(&pool_clone, &mut batch).await;
+                    received = rx.recv() => match received {
+                        Some(tick) => {
+                            batch.push(tick);
+                            if batch.len() >= 100 {
+                                flush_batch(&pool_clone, &mut batch).await;
+                            }
                         }
-                    }
+                        // Channel closed by shutdown: flush the remainder and exit. This
+                        // must live here, not in a `select!` `else` arm, which never runs
+                        // while the interval branch keeps firing.
+                        None => {
+                            flush_batch(&pool_clone, &mut batch).await;
+                            break;
+                        }
+                    },
                     _ = interval.tick() => {
                         if !batch.is_empty() {
                             flush_batch(&pool_clone, &mut batch).await;
                         }
-                    }
-                    else => {
-                        // Channel closed, flush remaining ticks and exit
-                        if !batch.is_empty() {
-                            flush_batch(&pool_clone, &mut batch).await;
-                        }
-                        break;
                     }
                 }
             }
@@ -265,8 +267,14 @@ where
             };
             let _ = self.router.route(&notification).await;
             
-            if let Err(e) = self.executor.execute(&signal).await {
-                tracing::error!("Executor failed to execute signal: {:?}", e);
+            match self.executor.execute(&signal).await {
+                Ok(()) => {}
+                // Expected, not failures: a Buy while already fully in the base asset,
+                // a Sell with nothing to sell, or any signal after a drawdown freeze.
+                Err(e @ (ExecutionError::InsufficientFunds(_) | ExecutionError::TradingFrozen(_))) => {
+                    tracing::info!(pair = %signal.pair.0, recommendation = ?signal.recommendation, "Signal skipped: {e}");
+                }
+                Err(e) => tracing::error!("Executor failed to execute signal: {:?}", e),
             }
         }
 
