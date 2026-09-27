@@ -82,19 +82,22 @@ pub fn buy_and_hold_return_pct(first_price: Decimal, last_price: Decimal, fee: D
     ((Decimal::ONE - fee) * last_price / first_price - Decimal::ONE) * Decimal::ONE_HUNDRED
 }
 
-/// Hours in a year; crypto trades around the clock, so no market-hours adjustment.
-const HOURS_PER_YEAR: u32 = 8760;
+/// Days in a year; crypto trades every day, so no trading-day adjustment.
+const DAYS_PER_YEAR: u32 = 365;
 
-/// Annualized Sharpe ratio from hourly equity (risk-free rate taken as zero).
+/// Annualized Sharpe ratio from daily equity (risk-free rate taken as zero).
+///
+/// Daily sampling is the market convention and works for any bar length,
+/// from 1-minute to daily candles.
 ///
 /// # Arguments
-/// * `hourly_equity` — portfolio value at the end of each hour, quote units.
+/// * `daily_equity` — portfolio value at the end of each UTC day, quote units.
 ///
 /// # Returns
-/// `mean(r) / stdev(r) × √8760` over hourly returns `r`, dimensionless;
+/// `mean(r) / stdev(r) × √365` over daily returns `r`, dimensionless;
 /// `None` with fewer than two returns or zero volatility (e.g. never traded).
-pub fn annualized_sharpe(hourly_equity: &[Decimal]) -> Option<Decimal> {
-    let returns: Vec<Decimal> = hourly_equity
+pub fn annualized_sharpe(daily_equity: &[Decimal]) -> Option<Decimal> {
+    let returns: Vec<Decimal> = daily_equity
         .windows(2)
         .map(|w| w[1].checked_div(w[0]).map(|ratio| ratio - Decimal::ONE))
         .collect::<Option<_>>()?;
@@ -113,7 +116,7 @@ pub fn annualized_sharpe(hourly_equity: &[Decimal]) -> Option<Decimal> {
     if stdev.is_zero() {
         return None;
     }
-    Some(mean / stdev * Decimal::from(HOURS_PER_YEAR).sqrt()?)
+    Some(mean / stdev * Decimal::from(DAYS_PER_YEAR).sqrt()?)
 }
 
 #[cfg(test)]
@@ -194,5 +197,14 @@ mod tests {
     fn sharpe_is_undefined_without_volatility_or_data() {
         assert_eq!(annualized_sharpe(&[dec!(100), dec!(100), dec!(100)]), None);
         assert_eq!(annualized_sharpe(&[dec!(100), dec!(101)]), None);
+    }
+
+    #[test]
+    fn sharpe_annualizes_daily_returns_with_365_days() {
+        // Daily returns +1%, 0%, +1%, 0%: mean 0.5%, sample stdev 0.5%·√(4/3).
+        let curve = [dec!(100), dec!(101), dec!(101), dec!(102.01), dec!(102.01)];
+        let expected = (0.75f64).sqrt() * 365f64.sqrt();
+        let s: f64 = annualized_sharpe(&curve).unwrap().try_into().unwrap();
+        assert!((s - expected).abs() < 1e-6, "got {s}, expected {expected}");
     }
 }

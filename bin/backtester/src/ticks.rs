@@ -152,21 +152,22 @@ pub async fn load_db_ticks(db_url: &str, pair: &Pair, multiplier: Decimal) -> Re
 }
 
 /// Parses Binance spot kline CSV (no header; `open_time, open, high, low,
-/// close, ...`) into four ticks per 1-minute candle, so intra-minute extremes
-/// reach the stop-loss check rather than only closes.
+/// close, volume, close_time, ...`) of any interval into four ticks per
+/// candle, so intra-candle extremes reach the stop-loss check rather than only closes.
 ///
-/// Tick order within the minute follows the usual OHLC path assumption: a
-/// rising candle (close ≥ open) is taken to dip before it rallies (O, L, H, C);
-/// a falling candle to rally before it dips (O, H, L, C). Ticks sit at +0 s,
-/// +20 s, +40 s, and +59 s, so the close is the bar's last tick.
+/// Tick order follows the usual OHLC path assumption: a rising candle
+/// (close ≥ open) is taken to dip before it rallies (O, L, H, C); a falling
+/// candle to rally before it dips (O, H, L, C). Ticks sit at the start, one
+/// third, and two thirds of the candle, and one second before it ends, so the
+/// close is the candle's last tick.
 ///
 /// # Arguments
-/// * `reader` — kline CSV bytes. `open_time` may be in milliseconds (files
-///   before 2025) or microseconds (2025 onward).
+/// * `reader` — kline CSV bytes. Times may be in milliseconds (files before
+///   2025) or microseconds (2025 onward).
 /// * `pair` — label for every tick. Prices are already quote-per-base.
 ///
 /// # Errors
-/// If a row has fewer than 5 fields or a field does not parse; names the line.
+/// If a row has fewer than 7 fields or a field does not parse; names the line.
 pub fn parse_binance_klines(reader: impl Read, pair: &Pair) -> Result<Vec<Tick>> {
     let mut ticks = Vec::new();
     let mut csv = csv::ReaderBuilder::new()
@@ -176,18 +177,15 @@ pub fn parse_binance_klines(reader: impl Read, pair: &Pair) -> Result<Vec<Tick>>
     for (i, record) in csv.records().enumerate() {
         let parse = || -> Result<[(i64, Decimal); 4]> {
             let record = record?;
-            if record.len() < 5 {
-                bail!("expected at least 5 fields, found {}", record.len());
+            if record.len() < 7 {
+                bail!("expected at least 7 fields, found {}", record.len());
             }
-            let open_time: i64 = record[0]
-                .parse()
-                .with_context(|| format!("open_time {:?}", &record[0]))?;
-            // Binance switched spot files from milliseconds to microseconds in 2025.
-            let t0 = if open_time >= 100_000_000_000_000 {
-                open_time / 1_000_000
-            } else {
-                open_time / 1_000
-            };
+            let t0 = parse_binance_secs(&record[0])?;
+            // close_time is the candle's last instant, so +1 s gives its length.
+            let length = parse_binance_secs(&record[6])? + 1 - t0;
+            if length <= 0 {
+                bail!("close_time precedes open_time");
+            }
             let [open, high, low, close] = [1, 2, 3, 4].map(|i| parse_price(&record[i]));
             let (open, high, low, close) = (open?, high?, low?, close?);
             let (second, third) = if close >= open {
@@ -197,9 +195,9 @@ pub fn parse_binance_klines(reader: impl Read, pair: &Pair) -> Result<Vec<Tick>>
             };
             Ok([
                 (t0, open),
-                (t0 + 20, second),
-                (t0 + 40, third),
-                (t0 + 59, close),
+                (t0 + length / 3, second),
+                (t0 + 2 * length / 3, third),
+                (t0 + length - 1, close),
             ])
         };
         for (secs, price) in parse().with_context(|| format!("line {}", i + 1))? {
@@ -211,6 +209,19 @@ pub fn parse_binance_klines(reader: impl Read, pair: &Pair) -> Result<Vec<Tick>>
         }
     }
     Ok(ticks)
+}
+
+/// Converts a Binance timestamp to Unix seconds. Spot files switched from
+/// milliseconds to microseconds in 2025; the magnitude tells them apart.
+fn parse_binance_secs(text: &str) -> Result<i64> {
+    let raw: i64 = text
+        .parse()
+        .with_context(|| format!("timestamp {text:?}"))?;
+    Ok(if raw >= 100_000_000_000_000 {
+        raw / 1_000_000
+    } else {
+        raw / 1_000
+    })
 }
 
 /// Loads every Binance kline CSV at `paths` (files, or directories of `.csv`).
@@ -331,8 +342,32 @@ mod tests {
 
     #[test]
     fn short_kline_rows_are_reported_with_their_line() {
-        let csv = "1704067200000,100,104,90,92\n1704067260000,100\n";
+        let csv = "1704067200000,100,104,90,92,1,1704067259999\n1704067260000,100\n";
         let err = parse_binance_klines(csv.as_bytes(), &Pair::new("WETH/USDC")).unwrap_err();
         assert!(format!("{err:#}").contains("line 2"), "error was: {err:#}");
+    }
+
+    #[test]
+    fn daily_kline_spreads_ticks_across_the_day() {
+        // 2024-01-01 daily candle in milliseconds: close_time is the last millisecond of the day.
+        let csv = "1704067200000,100,110,95,105,1,1704153599999,0,0,0,0,0\n";
+        let ticks = parse_binance_klines(csv.as_bytes(), &Pair::new("WETH/USDC")).unwrap();
+        let t0 = 1_704_067_200;
+        assert_eq!(
+            ticks,
+            vec![
+                tick(dec!(100), t0),
+                tick(dec!(95), t0 + 28_800),
+                tick(dec!(110), t0 + 57_600),
+                tick(dec!(105), t0 + 86_399)
+            ]
+        );
+    }
+
+    #[test]
+    fn kline_rows_need_a_close_time() {
+        let csv = "1704067200000,100,104,90,92\n";
+        let err = parse_binance_klines(csv.as_bytes(), &Pair::new("WETH/USDC")).unwrap_err();
+        assert!(format!("{err:#}").contains("line 1"), "error was: {err:#}");
     }
 }

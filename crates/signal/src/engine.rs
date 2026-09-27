@@ -63,6 +63,13 @@ pub enum SignalReason {
         /// overbought level for a Sell.
         rsi_threshold: u32,
     },
+    /// [`TrendSignalEngine`]: the closed bar crossed its simple moving average.
+    TrendCross {
+        /// Simple moving average of the last closes, quote-per-base.
+        average: Decimal,
+        /// Time covered by the averaged bars (bar count × bar length).
+        span: TimeDelta,
+    },
     /// [`AiSignalEngine`]: the model's forecast on the bar that just closed.
     Model {
         /// Model probability that price is higher at the forecast horizon, in
@@ -532,6 +539,80 @@ impl SignalEngine for QuantSignalEngine {
     }
 }
 
+/// Time-series trend filter: hold the base asset while the closed bar is above
+/// its simple moving average, hold quote while it is below.
+///
+/// One parameter, standard in trend following (e.g. the 50- or 200-day
+/// average). Signals fire only when the close crosses the average, so trades
+/// are rare and each targets a large move relative to its cost.
+#[derive(Debug, Clone, Copy)]
+pub struct TrendSignalEngine {
+    /// Bars in the moving average (at least 2).
+    pub sma_bars: usize,
+    /// Bar length in seconds; a positive whole number of minutes.
+    pub bar_secs: i64,
+}
+
+impl TrendSignalEngine {
+    /// Creates a trend filter over `sma_bars` bars of length `bar`.
+    ///
+    /// # Arguments
+    /// * `sma_bars` — bars averaged (e.g. `50`); at least 2.
+    /// * `bar` — bar length (e.g. one day); a positive whole number of minutes.
+    ///
+    /// # Errors
+    /// [`SignalError::InvalidParameter`] if either argument is out of range.
+    pub fn new(sma_bars: usize, bar: TimeDelta) -> Result<Self, SignalError> {
+        if sma_bars < 2 {
+            return Err(SignalError::InvalidParameter(format!(
+                "moving average needs at least 2 bars, got {sma_bars}"
+            )));
+        }
+        let bar_secs = bar.num_seconds();
+        if bar_secs <= 0 || bar_secs % 60 != 0 {
+            return Err(SignalError::InvalidParameter(format!(
+                "bar must be a positive whole number of minutes, got {bar_secs}s"
+            )));
+        }
+        Ok(Self { sma_bars, bar_secs })
+    }
+
+    /// Tick history the caller's window must hold: the averaged bars, plus the
+    /// previous bar for the crossing check, plus the bar still forming.
+    pub fn required_history(&self) -> TimeDelta {
+        TimeDelta::seconds((self.sma_bars as i64 + 2) * self.bar_secs)
+    }
+
+    /// Buy while the last close is above its average, Sell while below; no view at equality.
+    fn trend_rule(&self, closes: &[Decimal]) -> Option<(TradeRecommendation, SignalReason)> {
+        let recent = closes.get(closes.len().checked_sub(self.sma_bars)?..)?;
+        let average = recent.iter().sum::<Decimal>() / Decimal::from(self.sma_bars);
+        let last = *recent.last()?;
+        let recommendation = match last.cmp(&average) {
+            std::cmp::Ordering::Greater => TradeRecommendation::Buy,
+            std::cmp::Ordering::Less => TradeRecommendation::Sell,
+            std::cmp::Ordering::Equal => return None,
+        };
+        let span = TimeDelta::seconds(self.sma_bars as i64 * self.bar_secs);
+        Some((recommendation, SignalReason::TrendCross { average, span }))
+    }
+}
+
+impl SignalEngine for TrendSignalEngine {
+    /// Evaluates once per closed bar and fires only when the close crosses
+    /// its average — see [`closed_bars_at_bar_open`] and [`fire_on_transition`].
+    fn evaluate(&self, window: &MarketWindow<'_>) -> Option<Signal> {
+        let closes = closed_bars_at_bar_open(window.history, &window.current, self.bar_secs)?;
+        let (recommendation, reason) = fire_on_transition(&closes, |c| self.trend_rule(c))?;
+        Some(Signal {
+            pair: window.pair.clone(),
+            price: window.current.price,
+            recommendation,
+            reason,
+        })
+    }
+}
+
 /// Pure helper mapping probability or discrete label to trade recommendation.
 ///
 /// # Arguments
@@ -711,8 +792,9 @@ mod tests {
     use rust_decimal_macros::dec;
 
     use crate::engine::{
-        QuantSignalEngine, Signal, SignalEngine, SignalReason, TwapSignalEngine, calculate_macd,
-        calculate_rsi, closed_bars_at_bar_open, extract_bar_closes, fire_on_transition,
+        QuantSignalEngine, Signal, SignalEngine, SignalReason, TrendSignalEngine, TwapSignalEngine,
+        calculate_macd, calculate_rsi, closed_bars_at_bar_open, extract_bar_closes,
+        fire_on_transition,
     };
     use bot_core::market::{MarketWindow, PricePoint};
 
@@ -1156,5 +1238,85 @@ mod tests {
             QuantSignalEngine::new(14, 12, 26, 9).required_history(),
             TimeDelta::minutes(37)
         );
+    }
+
+    // ── Trend filter ─────────────────────────────────────────────────────────
+
+    fn daily_series(closes: &[Decimal]) -> Vec<PricePoint> {
+        let start = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
+        closes
+            .iter()
+            .enumerate()
+            .map(|(i, &price)| PricePoint {
+                price,
+                ts: Timestamp::from_utc(start + TimeDelta::days(i as i64)),
+            })
+            .collect()
+    }
+
+    fn trend_signals(
+        e: &TrendSignalEngine,
+        pts: &[PricePoint],
+    ) -> Vec<(TradeRecommendation, Decimal)> {
+        (1..pts.len())
+            .filter_map(|i| e.evaluate(&window(pts[i], &pts[..i])))
+            .map(|s| (s.recommendation, s.price))
+            .collect()
+    }
+
+    #[test]
+    fn trend_buys_on_crossing_above_its_average_and_sells_on_crossing_below() {
+        let e = TrendSignalEngine::new(3, TimeDelta::days(1)).unwrap();
+        // Closes by day; each day's single tick both closes the previous bar and opens the next.
+        let closes = [10, 10, 10, 9, 12, 13, 14, 15, 11, 10, 9].map(Decimal::from);
+        let pts = daily_series(&closes);
+        // Bar 2 closes at the average (10 vs 10): no view. Bar 3 (9 < 9.67): Sell.
+        // Bar 4 (12 > 10.33): Buy, then stays above through bar 7. Bar 8 (11 < 13.33): Sell.
+        assert_eq!(
+            trend_signals(&e, &pts),
+            vec![
+                (TradeRecommendation::Sell, Decimal::from(12)),
+                (TradeRecommendation::Buy, Decimal::from(13)),
+                (TradeRecommendation::Sell, Decimal::from(10)),
+            ]
+        );
+    }
+
+    #[test]
+    fn trend_reason_carries_the_average_and_its_span() {
+        let e = TrendSignalEngine::new(3, TimeDelta::days(1)).unwrap();
+        let pts = daily_series(&[10, 10, 10, 12, 12].map(Decimal::from));
+        let signal = (1..pts.len())
+            .find_map(|i| e.evaluate(&window(pts[i], &pts[..i])))
+            .unwrap();
+        assert_eq!(
+            signal.reason,
+            SignalReason::TrendCross {
+                average: dec!(32) / dec!(3),
+                span: TimeDelta::days(3)
+            }
+        );
+    }
+
+    #[test]
+    fn trend_ignores_ticks_inside_a_forming_bar() {
+        let e = TrendSignalEngine::new(3, TimeDelta::days(1)).unwrap();
+        let pts = daily_series(&[10, 10, 10, 12].map(Decimal::from));
+        let mid_day = PricePoint {
+            price: dec!(50),
+            ts: Timestamp::from_utc(Utc.with_ymd_and_hms(2024, 1, 4, 12, 0, 0).unwrap()),
+        };
+        assert!(e.evaluate(&window(mid_day, &pts)).is_none());
+    }
+
+    #[test]
+    fn trend_parameters_are_validated_and_size_the_window() {
+        assert!(
+            TrendSignalEngine::new(1, TimeDelta::days(1)).is_err(),
+            "an average needs 2+ bars"
+        );
+        assert!(TrendSignalEngine::new(50, TimeDelta::seconds(30)).is_err());
+        let e = TrendSignalEngine::new(50, TimeDelta::days(1)).unwrap();
+        assert_eq!(e.required_history(), TimeDelta::days(52));
     }
 }

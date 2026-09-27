@@ -67,6 +67,18 @@ fn explain(signal: &Signal) -> String {
                 display_price(twap)
             )
         }
+        SignalReason::TrendCross { average, span } => {
+            let (side, trend) = if is_buy {
+                ("above", "an uptrend")
+            } else {
+                ("below", "a downtrend")
+            };
+            format!(
+                "price closed {side} its {} average of {}, signalling {trend}.",
+                span_label(span),
+                display_price(average)
+            )
+        }
         SignalReason::Model { prob_up: Some(p) } => format!(
             "model gives a {}% chance the price rises over its forecast horizon.",
             (p * Decimal::ONE_HUNDRED).round_dp(1).normalize()
@@ -92,12 +104,15 @@ fn signed(value: Decimal) -> String {
     }
 }
 
-/// Renders a window length as e.g. `30-minute`, or `45-second` below a minute.
+/// Renders a window length in its largest whole unit: `50-day`, `6-hour`,
+/// `30-minute`, or `45-second`.
 fn span_label(span: TimeDelta) -> String {
-    if span >= TimeDelta::minutes(1) {
-        format!("{}-minute", span.num_minutes())
-    } else {
-        format!("{}-second", span.num_seconds())
+    let secs = span.num_seconds();
+    match secs {
+        s if s >= 86_400 && s % 86_400 == 0 => format!("{}-day", s / 86_400),
+        s if s >= 3_600 && s % 3_600 == 0 => format!("{}-hour", s / 3_600),
+        s if s >= 60 => format!("{}-minute", s / 60),
+        s => format!("{s}-second"),
     }
 }
 
@@ -192,6 +207,35 @@ mod tests {
             text,
             "SELL WETH/USDC at 2451.23\n\
              Why: model predicts the price falls over its forecast horizon."
+        );
+    }
+
+    #[test]
+    fn trend_cross_explains_the_average_in_days() {
+        let text = describe_signal(&signal(
+            TradeRecommendation::Buy,
+            SignalReason::TrendCross {
+                average: dec!(2300.5),
+                span: TimeDelta::days(50),
+            },
+        ));
+        assert_eq!(
+            text,
+            "BUY WETH/USDC at 2451.23\n\
+             Why: price closed above its 50-day average of 2300.5, signalling an uptrend."
+        );
+        let text = describe_signal(&signal(
+            TradeRecommendation::Sell,
+            SignalReason::TrendCross {
+                average: dec!(2500),
+                span: TimeDelta::hours(6),
+            },
+        ));
+        assert!(
+            text.ends_with(
+                "Why: price closed below its 6-hour average of 2500, signalling a downtrend."
+            ),
+            "{text}"
         );
     }
 }

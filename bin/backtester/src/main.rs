@@ -21,7 +21,9 @@ use notify::notifier::{Notifier, Severity};
 use notify::router::{NotificationRouter, Route};
 use observer::observer::Observer;
 use rust_decimal::Decimal;
-use signal::engine::{AiSignalEngine, QuantSignalEngine, SignalEngine, TwapSignalEngine};
+use signal::engine::{
+    AiSignalEngine, QuantSignalEngine, SignalEngine, TrendSignalEngine, TwapSignalEngine,
+};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
 use std::str::FromStr;
 
@@ -34,6 +36,8 @@ enum EngineKind {
     Twap,
     /// ONNX model inference (requires --model).
     Ai,
+    /// Trend filter: hold while the close is above its --sma-bars average of --bar-minutes bars.
+    Trend,
 }
 
 /// Replay recorded ticks through the trading pipeline and report performance.
@@ -71,7 +75,11 @@ struct Args {
     #[arg(long, value_enum, default_value = "quant")]
     engine: EngineKind,
 
-    /// Quant bar length in minutes (1, 5, 15, 60, ...). Longer bars trade less often.
+    /// Trend: bars in the moving average (e.g. 50 with --bar-minutes 1440 = 50-day average).
+    #[arg(long, default_value = "50")]
+    sma_bars: usize,
+
+    /// Quant/Trend bar length in minutes (1, 5, 15, 60, 1440, ...). Longer bars trade less often.
     #[arg(long, default_value = "1")]
     bar_minutes: i64,
 
@@ -141,6 +149,8 @@ struct EquitySample {
     ts: Timestamp,
     /// Quote + base × price, in quote units.
     equity: Decimal,
+    /// Market price at the sample, quote-per-base (buy & hold's curve is proportional to it).
+    price: Decimal,
     in_position: bool,
 }
 
@@ -226,6 +236,12 @@ fn build_engine(args: &Args) -> Result<(Box<dyn SignalEngine>, TimeDelta)> {
             let window = engine.required_history();
             (Box::new(engine), window)
         }
+        EngineKind::Trend => {
+            let engine =
+                TrendSignalEngine::new(args.sma_bars, TimeDelta::minutes(args.bar_minutes))?;
+            let window = engine.required_history();
+            (Box::new(engine), window)
+        }
         EngineKind::Twap => (
             Box::new(TwapSignalEngine::new(args.twap_threshold_pct, hour)),
             hour,
@@ -294,6 +310,7 @@ async fn replay(
             samples.push(EquitySample {
                 ts,
                 equity: b.quote + b.base * price,
+                price,
                 in_position: b.base > Decimal::ZERO,
             });
         }
@@ -324,9 +341,9 @@ async fn print_report(
     let hold_pct = report::buy_and_hold_return_pct(first.price, last.price, fee);
 
     let equity: Vec<Decimal> = samples.iter().map(|s| s.equity).collect();
-    let hourly: Vec<Decimal> = samples
-        .chunk_by(|a, b| a.ts.timestamp() / 3600 == b.ts.timestamp() / 3600)
-        .filter_map(|hour| hour.last().map(|s| s.equity))
+    let daily: Vec<Decimal> = samples
+        .chunk_by(|a, b| a.ts.timestamp().div_euclid(86_400) == b.ts.timestamp().div_euclid(86_400))
+        .filter_map(|day| day.last().map(|s| s.equity))
         .collect();
     let exposure_pct = if samples.is_empty() {
         Decimal::ZERO
@@ -342,7 +359,9 @@ async fn print_report(
     let days = Decimal::from((last.ts - first.ts).num_seconds()) / Decimal::from(86_400);
 
     let max_drawdown = report::max_drawdown_pct(&equity);
-    let sharpe = report::annualized_sharpe(&hourly);
+    let prices: Vec<Decimal> = samples.iter().map(|s| s.price).collect();
+    let hold_max_drawdown = report::max_drawdown_pct(&prices);
+    let sharpe = report::annualized_sharpe(&daily);
     let fees = report::fees_paid(&trades, fee);
     let win_rate = (!pnls.is_empty())
         .then(|| Decimal::from(wins) / Decimal::from(pnls.len()) * Decimal::ONE_HUNDRED);
@@ -355,16 +374,18 @@ async fn print_report(
         if is_new {
             writeln!(
                 file,
-                "engine,bar_minutes,rsi_oversold,rsi_overbought,stop_loss_pct,fee,from,to,net_pct,hold_pct,\
-                 max_drawdown_pct,sharpe,round_trips,win_rate_pct,fees_paid,exposure_pct"
+                "engine,bar_minutes,sma_bars,rsi_oversold,rsi_overbought,stop_loss_pct,fee,from,to,net_pct,\
+                 hold_pct,max_drawdown_pct,hold_max_drawdown_pct,sharpe,round_trips,win_rate_pct,fees_paid,\
+                 exposure_pct"
             )?;
         }
         let opt = |d: Option<Decimal>| d.map_or(String::new(), |v| v.round_dp(2).to_string());
         writeln!(
             file,
-            "{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             args.engine,
             args.bar_minutes,
+            args.sma_bars,
             args.rsi_oversold,
             args.rsi_overbought,
             args.stop_loss_pct,
@@ -374,6 +395,7 @@ async fn print_report(
             net_pct.round_dp(2),
             hold_pct.round_dp(2),
             max_drawdown.round_dp(2),
+            hold_max_drawdown.round_dp(2),
             opt(sharpe),
             pnls.len(),
             opt(win_rate),
@@ -413,8 +435,9 @@ async fn print_report(
     println!();
     println!("RISK");
     println!(
-        "  Max drawdown         {}%   <- worst fall from a previous high",
-        max_drawdown.round_dp(2)
+        "  Max drawdown         {}%   <- worst fall from a previous high (buy & hold: {}%)",
+        max_drawdown.round_dp(2),
+        hold_max_drawdown.round_dp(2)
     );
     match sharpe {
         Some(s) => println!(
