@@ -97,7 +97,9 @@ async fn main() -> Result<()> {
         (Box::new(engine), window)
     } else {
         tracing::info!("Initializing QuantSignalEngine...");
-        let engine = QuantSignalEngine::new(args.rsi_period, args.macd_fast, args.macd_slow, args.macd_signal);
+        let engine = QuantSignalEngine::new(args.rsi_period, args.macd_fast, args.macd_slow, args.macd_signal)
+            .with_bar(chrono::TimeDelta::minutes(args.bar_minutes))?
+            .with_rsi_bands(args.rsi_oversold, args.rsi_overbought)?;
         let window = engine.required_history();
         (Box::new(engine), window)
     };
@@ -118,6 +120,7 @@ async fn main() -> Result<()> {
         
     let paper_trader = executor::paper::PaperTrader::new(executor_pool, stop_loss_pct, max_drawdown_pct)
         .await
+        .and_then(|trader| trader.with_fee_pct(args.paper_fee))
         .context("Failed to initialize PaperTrader")?;
 
     let mut observer = Observer::new_with_db(

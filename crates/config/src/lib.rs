@@ -48,6 +48,22 @@ pub struct BotConfig {
     #[arg(long, env = "BOT_MACD_SIGNAL", default_value = "9")]
     pub macd_signal: usize,
 
+    /// Quant engine bar length in minutes (1, 5, 15, 60, ...)
+    #[arg(long, env = "BOT_BAR_MINUTES", default_value = "1")]
+    pub bar_minutes: i64,
+
+    /// Quant engine: Buy only when RSI is below this level
+    #[arg(long, env = "BOT_RSI_OVERSOLD", default_value = "30")]
+    pub rsi_oversold: u32,
+
+    /// Quant engine: Sell only when RSI is above this level
+    #[arg(long, env = "BOT_RSI_OVERBOUGHT", default_value = "70")]
+    pub rsi_overbought: u32,
+
+    /// Simulated cost per paper fill as a fraction (pool fee tier plus slippage/gas allowance)
+    #[arg(long, env = "BOT_PAPER_FEE", default_value = "0.001")]
+    pub paper_fee: Decimal,
+
     /// The EVM pool contract address to watch
     #[arg(long, env = "BOT_POOL_ADDRESS")]
     pub pool_address: String,
@@ -129,6 +145,10 @@ impl fmt::Debug for BotConfig {
             .field("macd_fast", &self.macd_fast)
             .field("macd_slow", &self.macd_slow)
             .field("macd_signal", &self.macd_signal)
+            .field("bar_minutes", &self.bar_minutes)
+            .field("rsi_oversold", &self.rsi_oversold)
+            .field("rsi_overbought", &self.rsi_overbought)
+            .field("paper_fee", &self.paper_fee)
             .field("pool_address", &self.pool_address)
             .field("db_url", &self.db_url)
             .field("archive_interval_secs", &self.archive_interval_secs)
@@ -160,6 +180,10 @@ mod tests {
             macd_fast: 12,
             macd_slow: 26,
             macd_signal: 9,
+            bar_minutes: 1,
+            rsi_oversold: 30,
+            rsi_overbought: 70,
+            paper_fee: Decimal::new(1, 3),
             pool_address: "0x0000000000000000000000000000000000000000".into(),
             db_url: "sqlite::memory:".into(),
             archive_interval_secs: 86400,
@@ -193,6 +217,10 @@ mod tests {
             macd_fast: 12,
             macd_slow: 26,
             macd_signal: 9,
+            bar_minutes: 1,
+            rsi_oversold: 30,
+            rsi_overbought: 70,
+            paper_fee: Decimal::new(1, 3),
             pool_address: "0x1111111111111111111111111111111111111111".into(),
             db_url: "sqlite::memory:".into(),
             archive_interval_secs: 86400,
