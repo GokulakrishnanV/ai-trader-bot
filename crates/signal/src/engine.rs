@@ -9,6 +9,8 @@ use rust_decimal::Decimal;
 use bot_core::market::{MarketWindow, PricePoint};
 use ndarray::Array2;
 
+use crate::features::{AI_FEATURE_NAMES, AI_LOOKBACK_BARS, ai_features};
+
 /// Typed errors that can occur during signal engine initialization or operation.
 #[derive(Debug, thiserror::Error)]
 pub enum SignalError {
@@ -269,7 +271,7 @@ pub fn fire_on_transition<T>(
     (previous_recommendation != Some(recommendation)).then_some((recommendation, evidence))
 }
 
-fn calculate_rsi(prices: &[Decimal], period: usize) -> Option<Decimal> {
+pub(crate) fn calculate_rsi(prices: &[Decimal], period: usize) -> Option<Decimal> {
     if period == 0 || prices.len() <= period {
         return None;
     }
@@ -344,7 +346,7 @@ fn calculate_ema(prices: &[Decimal], period: usize) -> Option<Vec<Decimal>> {
     Some(emas)
 }
 
-fn calculate_macd(prices: &[Decimal], fast_period: usize, slow_period: usize, signal_period: usize) -> Option<(Decimal, Decimal)> {
+pub(crate) fn calculate_macd(prices: &[Decimal], fast_period: usize, slow_period: usize, signal_period: usize) -> Option<(Decimal, Decimal)> {
     let fast_emas = calculate_ema(prices, fast_period)?;
     let slow_emas = calculate_ema(prices, slow_period)?;
     
@@ -529,47 +531,25 @@ pub fn classify_recommendation(
     }
 }
 
-/// Machine learning signal engine running in-memory ONNX Random Forest model inference.
-/// Computes features `[price, rsi, macd, macd_signal, macd_diff]` and maps class probabilities
-/// to trade recommendations using calibrated confidence thresholds.
+/// Machine learning signal engine: runs an ONNX classifier on the
+/// [`crate::features::ai_features`] of the latest closed 1-minute bars and maps
+/// its up-probability to a recommendation via [`classify_recommendation`].
 pub struct AiSignalEngine {
-    /// In-memory ONNX Runtime session protected by mutex for non-blocking multi-thread access.
+    /// In-memory ONNX Runtime session; the mutex serializes `run`, which needs `&mut`.
     pub session: std::sync::Mutex<ort::session::Session>,
     /// Path to the ONNX model file on disk.
     pub model_path: std::path::PathBuf,
-    /// RSI lookback period in 1-minute bars.
-    pub rsi_period: usize,
-    /// MACD fast EMA period in 1-minute bars.
-    pub macd_fast: usize,
-    /// MACD slow EMA period in 1-minute bars.
-    pub macd_slow: usize,
-    /// MACD signal EMA period in 1-minute bars.
-    pub macd_signal: usize,
 }
 
 impl AiSignalEngine {
-    /// Initializes an [`AiSignalEngine`] by loading and optimizing an ONNX model from disk.
+    /// Loads and optimizes an ONNX model trained on [`crate::features::AI_FEATURE_NAMES`].
     ///
     /// # Arguments
-    /// * `model_path` — Filesystem path to the exported `.onnx` model file.
-    /// * `rsi_period` — Lookback period for technical RSI feature computation (1-minute bars).
-    /// * `macd_fast` — Fast EMA period for technical MACD feature computation.
-    /// * `macd_slow` — Slow EMA period for technical MACD feature computation.
-    /// * `macd_signal` — Signal smoothing EMA period for technical MACD feature computation.
-    ///
-    /// # Returns
-    /// An initialized [`AiSignalEngine`] ready for in-memory inference.
+    /// * `model_path` — the `.onnx` file exported by `ai_engine/train.py`.
     ///
     /// # Errors
-    /// Returns [`SignalError::SessionInit`] if ONNX session compilation or model loading fails.
-    /// Returns [`SignalError::Io`] if reading the model file from disk fails.
-    pub fn new(
-        model_path: &std::path::Path,
-        rsi_period: usize,
-        macd_fast: usize,
-        macd_slow: usize,
-        macd_signal: usize,
-    ) -> Result<Self, SignalError> {
+    /// [`SignalError::SessionInit`] if the ONNX session cannot be built or the model fails to load.
+    pub fn new(model_path: &std::path::Path) -> Result<Self, SignalError> {
         let session = ort::session::Session::builder()
             .map_err(|e| SignalError::SessionInit(format!("builder error: {e:?}")))?
             .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
@@ -580,46 +560,36 @@ impl AiSignalEngine {
         Ok(Self {
             session: std::sync::Mutex::new(session),
             model_path: model_path.to_path_buf(),
-            rsi_period,
-            macd_fast,
-            macd_slow,
-            macd_signal,
         })
     }
-}
 
-impl AiSignalEngine {
-    /// Runs the model on features of the latest closed bar and maps its output
-    /// through [`classify_recommendation`].
+    /// Tick history the caller's window must hold: the feature lookback, plus the
+    /// previous bar for the transition check, plus the bar still forming.
+    ///
+    /// # Returns
+    /// A duration in whole minutes.
+    pub fn required_history(&self) -> TimeDelta {
+        TimeDelta::minutes(AI_LOOKBACK_BARS as i64 + 2)
+    }
+
+    /// Runs the model on the latest closed bars and maps its output through
+    /// [`classify_recommendation`].
     ///
     /// # Returns
     /// The recommendation and the model's up-probability, or `None` if the
-    /// model is not confident, inference fails, or indicators cannot warm up.
+    /// model is not confident, inference fails, or there are too few bars.
     fn model_rule(&self, closes: &[Decimal]) -> Option<(TradeRecommendation, SignalReason)> {
-        let min_bars = std::cmp::max(self.rsi_period, self.macd_slow + self.macd_signal);
-        if closes.len() <= min_bars {
-            return None;
-        }
-
-        let rsi = calculate_rsi(closes, self.rsi_period)?;
-        let (macd, macd_signal) = calculate_macd(closes, self.macd_fast, self.macd_slow, self.macd_signal)?;
-        let macd_diff = macd - macd_signal;
-        
-        let price_f32: f32 = (*closes.last()?).try_into().ok()?;
-        let rsi_f32: f32 = rsi.try_into().ok()?;
-        let macd_f32: f32 = macd.try_into().ok()?;
-        let signal_f32: f32 = macd_signal.try_into().ok()?;
-        let diff_f32: f32 = macd_diff.try_into().ok()?;
-
-        // Feature vector matches train.py: ['price', 'rsi', 'macd', 'macd_signal', 'macd_diff']
-        let input_array = match Array2::from_shape_vec((1, 5), vec![price_f32, rsi_f32, macd_f32, signal_f32, diff_f32]) {
+        let features = ai_features(closes)?;
+        // The exported model takes float32 input.
+        let input: Vec<f32> = features.iter().map(|&f| f as f32).collect();
+        let input_array = match Array2::from_shape_vec((1, AI_FEATURE_NAMES.len()), input) {
             Ok(arr) => arr,
             Err(e) => {
                 tracing::error!("Failed to construct feature array: {:?}", e);
                 return None;
             }
         };
-        
+
         // Convert to ort tensor.
         let input_tensor = match ort::value::Value::from_array(input_array) {
             Ok(t) => t,

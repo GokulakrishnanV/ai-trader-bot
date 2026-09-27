@@ -2,6 +2,7 @@
 //! pipeline and reports whether the strategy made money, after fees, versus
 //! simply buying and holding.
 
+mod export;
 mod report;
 mod ticks;
 
@@ -82,6 +83,11 @@ struct Args {
     #[arg(long, default_value = "70")]
     rsi_overbought: u32,
 
+    /// Instead of replaying, write AI training rows (bar time, features, 15-minute-ahead
+    /// label) for the loaded ticks to this CSV and exit. See ai_engine/train.py.
+    #[arg(long)]
+    export_features: Option<PathBuf>,
+
     /// Append a one-line CSV summary of this run to this file (header written if new).
     #[arg(long)]
     summary_csv: Option<PathBuf>,
@@ -151,6 +157,9 @@ async fn main() -> Result<()> {
     };
     let tick_count = ticks.len();
     tracing::info!(ticks = tick_count, "Loaded ticks");
+    if let Some(path) = &args.export_features {
+        return write_training_rows(path, &ticks);
+    }
 
     // Scratch files, not in-memory DBs: sqlx recycles idle pool connections,
     // and an in-memory database vanishes with its connection. The paper trader
@@ -168,6 +177,22 @@ async fn main() -> Result<()> {
     let (trader, samples) = result?;
 
     print_report(&args, &pair, (&first, &last, tick_count), &trader, &samples).await
+}
+
+/// Writes one CSV row per labelled bar: `bar_open_utc, <features...>, up` (1/0).
+fn write_training_rows(path: &PathBuf, ticks: &[Tick]) -> Result<()> {
+    let (first_minute, closes) = export::minute_closes(ticks).context("no ticks to export")?;
+    let rows = export::labelled_rows(&closes);
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    writeln!(out, "bar_open_utc,{},up", signal::features::AI_FEATURE_NAMES.join(","))?;
+    for row in &rows {
+        let secs = (first_minute + row.bar as i64) * 60;
+        let features: Vec<String> = row.features.iter().map(f64::to_string).collect();
+        writeln!(out, "{secs},{},{}", features.join(","), u8::from(row.up))?;
+    }
+    out.flush()?;
+    println!("Wrote {} training rows to {}", rows.len(), path.display());
+    Ok(())
 }
 
 async fn load(args: &Args, pair: &Pair) -> Result<Vec<Tick>> {
@@ -194,13 +219,12 @@ fn build_engine(args: &Args) -> Result<(Box<dyn SignalEngine>, TimeDelta)> {
             (Box::new(engine), window)
         }
         EngineKind::Twap => (Box::new(TwapSignalEngine::new(args.twap_threshold_pct, hour)), hour),
-        EngineKind::Ai => (
-            Box::new(
-                AiSignalEngine::new(&args.model, 14, 12, 26, 9)
-                    .with_context(|| format!("loading model {}", args.model.display()))?,
-            ),
-            hour,
-        ),
+        EngineKind::Ai => {
+            let engine = AiSignalEngine::new(&args.model)
+                .with_context(|| format!("loading model {}", args.model.display()))?;
+            let window = engine.required_history();
+            (Box::new(engine), window)
+        }
     })
 }
 

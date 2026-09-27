@@ -1,164 +1,124 @@
-import os
-import pandas as pd
-from ta.momentum import RSIIndicator
-from ta.trend import MACD
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import classification_report, accuracy_score
-import joblib
+"""Trains the AI signal model and exports it to ONNX, but only if it beats a
+naive baseline on later data it never saw.
 
-# ONNX specific imports
+Features come from the Rust backtester (`--export-features`), the same code
+the live engine runs, so training and live inference cannot disagree:
+
+    ./target/release/backtester --klines data/history/binance \
+        --export-features data/history/features.csv
+    ai_engine/venv/bin/python ai_engine/train.py \
+        --features data/history/features.csv --output data/model.onnx
+"""
+
+import argparse
+import os
+import sys
+
+import numpy as np
+import onnxruntime
+import pandas as pd
 from skl2onnx import convert_sklearn
 from skl2onnx.common.data_types import FloatTensorType
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, log_loss
 
-from data_loader import load_data, resample_to_1m_buckets
+# Must match signal::features::AI_FEATURE_NAMES in the Rust engine.
+FEATURES = ["ret_1", "ret_5", "ret_15", "ret_30", "volatility_30", "rsi_14", "macd_hist_pct"]
+# Must match LABEL_HORIZON_BARS in bin/backtester/src/export.rs.
+LABEL_HORIZON_BARS = 15
 
-def prepare_features(df):
+
+def chronological_split(df, test_fraction):
+    """Splits rows into an earlier training set and a later test set.
+
+    The last LABEL_HORIZON_BARS training rows are dropped ("purged"): their
+    labels look into the test period, which would leak test information.
     """
-    Computes RSI and MACD features.
-    """
-    if df.empty:
-        return df
-        
-    print("Computing technical features (RSI, MACD)...")
-    
-    # Sort just in case
-    df = df.sort_values(by='datetime')
-    
-    # Calculate RSI (14 periods)
-    rsi_indicator = RSIIndicator(close=df['price'], window=14)
-    df['rsi'] = rsi_indicator.rsi()
-    
-    # Calculate MACD (12, 26, 9)
-    macd_indicator = MACD(close=df['price'], window_slow=26, window_fast=12, window_sign=9)
-    df['macd'] = macd_indicator.macd()
-    df['macd_signal'] = macd_indicator.macd_signal()
-    df['macd_diff'] = macd_indicator.macd_diff()
-    
-    # Drop rows with NaN (early periods before indicators have enough data)
-    df = df.dropna()
-    
-    return df
+    if not df["bar_open_utc"].is_monotonic_increasing:
+        raise ValueError("rows must be in time order")
+    cut = int(len(df) * (1 - test_fraction))
+    return df.iloc[: max(cut - LABEL_HORIZON_BARS, 0)], df.iloc[cut:]
 
-def create_target(df, horizon_minutes=5):
-    """
-    Creates a target label: 1 if price is strictly higher `horizon_minutes` from now, else 0.
-    """
-    print(f"Creating prediction target (horizon: {horizon_minutes}m)...")
-    
-    # Shift price backwards to get the future price at the current row
-    df['future_price'] = df.groupby('pair')['price'].shift(-horizon_minutes)
-    
-    # Drop rows at the very end that have no future price
-    df = df.dropna(subset=['future_price'])
-    
-    # Target: 1 if future > current, else 0
-    df['target'] = (df['future_price'] > df['price']).astype(int)
-    
-    return df
 
-def train_model(df):
-    if df.empty:
-        print("No data available to train model.")
-        return None
-        
-    features = ['price', 'rsi', 'macd', 'macd_signal', 'macd_diff']
-    
-    X = df[features]
-    y = df['target']
-    
-    if len(X) < 100:
-        print(f"Warning: Very little data available ({len(X)} rows). Model may be inaccurate.")
-        
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, shuffle=False) # Time series, no shuffle
-    
-    print(f"Training RandomForestClassifier on {len(X_train)} samples...")
-    clf = RandomForestClassifier(n_estimators=100, max_depth=5, random_state=42)
-    clf.fit(X_train, y_train)
-    
-    print("Evaluating model...")
-    y_pred = clf.predict(X_test)
-    acc = accuracy_score(y_test, y_pred)
-    print(f"Accuracy: {acc:.4f}")
-    
-    # To prevent error if a class is missing in test set
-    if len(set(y_test)) > 1:
-        print(classification_report(y_test, y_pred))
-        
-    return clf, len(features)
+def baseline_metrics(y_train, y_test):
+    """What a model with no skill scores on the test set.
 
-def export_onnx(model, num_features, output_path="model.onnx"):
-    print(f"Exporting model to ONNX format at {output_path}...")
-    initial_type = [('float_input', FloatTensorType([None, num_features]))]
-    
-    # Use standard RandomForestClassifier conversion with zipmap=False so probabilities are exported as a float tensor
-    options = {type(model): {"zipmap": False}}
-    onnx_model = convert_sklearn(model, initial_types=initial_type, options=options, target_opset=12)
-    
-    with open(output_path, "wb") as f:
+    log_loss: always predicting the training set's up-rate.
+    majority_accuracy: always guessing the test set's more common outcome.
+    """
+    rate = float(np.mean(y_train))
+    return {
+        "log_loss": log_loss(y_test, np.full(len(y_test), rate), labels=[0, 1]),
+        "majority_accuracy": max(float(np.mean(y_test)), 1 - float(np.mean(y_test))),
+    }
+
+
+def promotion_decision(model, baseline):
+    """A model ships only if it beats both no-skill baselines on held-out data."""
+    if model["log_loss"] >= baseline["log_loss"]:
+        return False, f"log-loss {model['log_loss']:.5f} does not beat baseline {baseline['log_loss']:.5f}"
+    if model["accuracy"] <= baseline["majority_accuracy"]:
+        return False, f"accuracy {model['accuracy']:.4f} does not beat majority guess {baseline['majority_accuracy']:.4f}"
+    return True, "beats both baselines"
+
+
+def export_onnx(model, output_path, sample):
+    """Writes the model as ONNX after checking ONNX Runtime reproduces sklearn's probabilities."""
+    onnx_model = convert_sklearn(
+        model,
+        initial_types=[("float_input", FloatTensorType([None, len(FEATURES)]))],
+        # Plain probability tensor (not a list of dicts): the Rust engine reads output 1, column 1.
+        options={type(model): {"zipmap": False}},
+        target_opset=12,
+    )
+    session = onnxruntime.InferenceSession(onnx_model.SerializeToString())
+    onnx_probs = session.run(None, {"float_input": sample.astype(np.float32)})[1]
+    drift = float(np.max(np.abs(onnx_probs - model.predict_proba(sample.astype(np.float32)))))
+    if drift > 1e-4:
+        raise RuntimeError(f"ONNX probabilities differ from sklearn by {drift}")
+
+    temp_path = output_path + ".tmp"
+    with open(temp_path, "wb") as f:
         f.write(onnx_model.SerializeToString())
-    print("ONNX export complete.")
+    os.replace(temp_path, output_path)
+
 
 def main():
-    import argparse
-    parser = argparse.ArgumentParser(description="Train AI trading model and export ONNX")
-    parser.add_argument("--data", help="Path to raw CSV or archives directory", default=None)
-    parser.add_argument("--output", help="Output path for model.onnx", default=None)
-    parser.add_argument("--allow-synthetic", action="store_true", help="Allow synthetic random-walk data augmentation if historical bars < 60", default=False)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--features", required=True, help="CSV from backtester --export-features")
+    parser.add_argument("--output", required=True, help="where to write model.onnx if it passes")
+    parser.add_argument("--test-fraction", type=float, default=0.3)
     args = parser.parse_args()
 
-    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    archives_dir = args.data if args.data and os.path.isdir(args.data) else os.path.join(project_root, "archives")
-    fallback_csv = args.data if args.data and os.path.isfile(args.data) else os.path.join(project_root, "test_data.csv")
+    df = pd.read_csv(args.features)
+    missing = [c for c in FEATURES + ["bar_open_utc", "up"] if c not in df.columns]
+    if missing:
+        sys.exit(f"feature file lacks columns {missing}; re-export with the current backtester")
 
-    raw_df = load_data(archives_dir, fallback_csv=fallback_csv)
-    if raw_df.empty:
-        print("Error: No data loaded.")
-        return
-        
-    resampled_df = resample_to_1m_buckets(raw_df)
-    if len(resampled_df) < 60:
-        if not args.allow_synthetic:
-            print(f"Error: Only {len(resampled_df)} minute bars available (<60 required for MACD/RSI). Supply more historical data or use --allow-synthetic to enable test augmentation.")
-            return
-        print(f"Warning: Only {len(resampled_df)} minute bars available (<60 required for MACD/RSI). Augmenting dataset with synthetic random-walk bars from seed price...")
-        import numpy as np
-        np.random.seed(42)
-        base_price = float(raw_df['price'].iloc[0]) if not raw_df.empty else 2500.0
-        n_bars = 300
-        returns = np.random.normal(0.0001, 0.002, n_bars)
-        price_series = base_price * np.exp(np.cumsum(returns))
-        resampled_df = pd.DataFrame({
-            'datetime': pd.date_range(start='2024-01-01', periods=n_bars, freq='1min'),
-            'pair': 'WETH/USDC',
-            'price': price_series
-        })
+    train, test = chronological_split(df, args.test_fraction)
+    x_train, y_train = train[FEATURES].to_numpy(), train["up"].to_numpy()
+    x_test, y_test = test[FEATURES].to_numpy(), test["up"].to_numpy()
+    print(f"train rows {len(train):,} (up {y_train.mean():.2%}), test rows {len(test):,} (up {y_test.mean():.2%})")
 
-    features_df = prepare_features(resampled_df)
-    final_df = create_target(features_df, horizon_minutes=5)
-    
-    model_res = train_model(final_df)
-    if model_res is None:
-        print("Error: Model training returned None.")
-        return
-        
-    model, num_features = model_res
-    
-    if model is not None:
-        # Save standard joblib model
-        joblib_path = os.path.join(project_root, "model.joblib")
-        joblib.dump(model, joblib_path)
-        print(f"Model saved to {joblib_path}")
-        
-        # Save ONNX model
-        onnx_path = args.output if args.output else os.path.join(project_root, "model.onnx")
-        export_onnx(model, num_features, onnx_path)
+    # Shallow trees with large leaves: minute-level returns are mostly noise,
+    # and a flexible model memorizes it.
+    model = RandomForestClassifier(n_estimators=200, max_depth=6, min_samples_leaf=500, n_jobs=-1, random_state=42)
+    model.fit(x_train.astype(np.float32), y_train)
 
-        # Also mirror to data/model.onnx if data directory exists
-        data_dir = os.path.join(project_root, "data")
-        if os.path.isdir(data_dir):
-            data_onnx = os.path.join(data_dir, "model.onnx")
-            export_onnx(model, num_features, data_onnx)
+    probs = model.predict_proba(x_test.astype(np.float32))[:, 1]
+    scores = {"log_loss": log_loss(y_test, probs, labels=[0, 1]), "accuracy": accuracy_score(y_test, probs >= 0.5)}
+    baseline = baseline_metrics(y_train, y_test)
+    confident = np.mean((probs >= 0.6) | (probs <= 0.4))
+    print(f"model    log-loss {scores['log_loss']:.5f}  accuracy {scores['accuracy']:.4f}")
+    print(f"baseline log-loss {baseline['log_loss']:.5f}  accuracy {baseline['majority_accuracy']:.4f}")
+    print(f"test bars where the model is confident enough to trade (p>=0.6 or p<=0.4): {confident:.2%}")
+
+    promote, reason = promotion_decision(scores, baseline)
+    if not promote:
+        sys.exit(f"NOT PROMOTED: {reason}. No model written.")
+    export_onnx(model, args.output, x_test[:1000])
+    print(f"PROMOTED ({reason}): wrote {args.output}. Next: backtest it with --engine ai before any live use.")
+
 
 if __name__ == "__main__":
     main()

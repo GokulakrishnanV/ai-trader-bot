@@ -24,6 +24,8 @@ Machine learning inference embedded directly into the Rust process using Microso
   - In-memory execution session with Level 3 graph optimization.
   - Non-blocking hot-swap verification decoupled from tick evaluation loops.
 
-### 3. Python Training Pipeline (`ai_engine/`)
-- `data_loader.py`: Ingests compressed tick archives (`.csv.gz`) or raw tick CSV files (`test_data.csv`), resampling into 1-minute OHLCV close bars.
-- `train.py`: Computes feature matrix, trains `RandomForestClassifier` with walk-forward time-series splitting, and exports both `model.joblib` and `model.onnx` via `skl2onnx`.
+### 3. Training Pipeline (`ai_engine/`)
+- **Features** are defined once, in Rust (`signal::features::ai_features`): returns over 1/5/15/30 bars, 30-bar volatility, RSI/100, and MACD histogram / price over the last 64 closed 1-minute bars. All are scale-free; raw price is deliberately excluded.
+- **Export**: `backtester --klines data/history/binance --export-features data/history/features.csv` writes one row per bar with a label "close higher 15 minutes later". Training reads exactly what the live engine computes.
+- **Train**: `ai_engine/train.py` splits chronologically (later 30% held out, label horizon purged at the boundary), fits a shallow random forest, and writes `model.onnx` **only if** it beats both no-skill baselines (constant up-rate log-loss and majority-class accuracy) on the held-out period, after verifying ONNX Runtime reproduces sklearn's probabilities.
+- **No automatic retraining or promotion.** A promoted model must still be backtested with `--engine ai` before live use.

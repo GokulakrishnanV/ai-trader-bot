@@ -87,24 +87,19 @@ async fn main() -> Result<()> {
         "Pool discovered on chain"
     );
     
-    let max_window = chrono::TimeDelta::try_minutes(60).unwrap();
-    let engine: Box<dyn SignalEngine> = if args.use_ai {
+    // The observer's window is sized by the engine, so it always holds enough
+    // closed bars for the engine to fire.
+    let (engine, max_window): (Box<dyn SignalEngine>, chrono::TimeDelta) = if args.use_ai {
         tracing::info!("Initializing AiSignalEngine with model at {}...", args.model_path);
-        Box::new(AiSignalEngine::new(
-            std::path::Path::new(&args.model_path),
-            args.rsi_period, 
-            args.macd_fast,
-            args.macd_slow,
-            args.macd_signal,
-        ).context("Failed to initialize AiSignalEngine")?)
+        let engine = AiSignalEngine::new(std::path::Path::new(&args.model_path))
+            .context("Failed to initialize AiSignalEngine")?;
+        let window = engine.required_history();
+        (Box::new(engine), window)
     } else {
         tracing::info!("Initializing QuantSignalEngine...");
-        Box::new(QuantSignalEngine::new(
-            args.rsi_period, 
-            args.macd_fast,
-            args.macd_slow,
-            args.macd_signal,
-        ))
+        let engine = QuantSignalEngine::new(args.rsi_period, args.macd_fast, args.macd_slow, args.macd_signal);
+        let window = engine.required_history();
+        (Box::new(engine), window)
     };
 
     let connect_opts = args.db_url.parse::<sqlx::sqlite::SqliteConnectOptions>()
