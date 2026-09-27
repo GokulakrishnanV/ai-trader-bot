@@ -130,6 +130,59 @@ pub async fn load_db_ticks(db_url: &str, pair: &Pair, multiplier: Decimal) -> Re
         .collect()
 }
 
+/// Parses Binance spot kline CSV (no header; `open_time, open, high, low,
+/// close, ...`) into four ticks per 1-minute candle, so intra-minute extremes
+/// reach the stop-loss check rather than only closes.
+///
+/// Tick order within the minute follows the usual OHLC path assumption: a
+/// rising candle (close ≥ open) is taken to dip before it rallies (O, L, H, C);
+/// a falling candle to rally before it dips (O, H, L, C). Ticks sit at +0 s,
+/// +20 s, +40 s, and +59 s, so the close is the bar's last tick.
+///
+/// # Arguments
+/// * `reader` — kline CSV bytes. `open_time` may be in milliseconds (files
+///   before 2025) or microseconds (2025 onward).
+/// * `pair` — label for every tick. Prices are already quote-per-base.
+///
+/// # Errors
+/// If a row has fewer than 5 fields or a field does not parse; names the line.
+pub fn parse_binance_klines(reader: impl Read, pair: &Pair) -> Result<Vec<Tick>> {
+    let mut ticks = Vec::new();
+    let mut csv = csv::ReaderBuilder::new().has_headers(false).flexible(true).from_reader(reader);
+    for (i, record) in csv.records().enumerate() {
+        let parse = || -> Result<[(i64, Decimal); 4]> {
+            let record = record?;
+            if record.len() < 5 {
+                bail!("expected at least 5 fields, found {}", record.len());
+            }
+            let open_time: i64 = record[0].parse().with_context(|| format!("open_time {:?}", &record[0]))?;
+            // Binance switched spot files from milliseconds to microseconds in 2025.
+            let t0 = if open_time >= 100_000_000_000_000 { open_time / 1_000_000 } else { open_time / 1_000 };
+            let [open, high, low, close] = [1, 2, 3, 4].map(|i| parse_price(&record[i]));
+            let (open, high, low, close) = (open?, high?, low?, close?);
+            let (second, third) = if close >= open { (low, high) } else { (high, low) };
+            Ok([(t0, open), (t0 + 20, second), (t0 + 40, third), (t0 + 59, close)])
+        };
+        for (secs, price) in parse().with_context(|| format!("line {}", i + 1))? {
+            ticks.push(Tick { pair: pair.clone(), price, ts: from_unix_secs(secs)? });
+        }
+    }
+    Ok(ticks)
+}
+
+/// Loads every Binance kline CSV at `paths` (files, or directories of `.csv`).
+///
+/// # Errors
+/// If a path cannot be read or a file fails to parse; the error names the file.
+pub fn load_klines(paths: &[PathBuf], pair: &Pair) -> Result<Vec<Tick>> {
+    let mut ticks = Vec::new();
+    for file in expand_paths(paths)? {
+        let handle = std::fs::File::open(&file).with_context(|| format!("opening {}", file.display()))?;
+        ticks.extend(parse_binance_klines(handle, pair).with_context(|| format!("reading {}", file.display()))?);
+    }
+    Ok(ticks)
+}
+
 /// Sorts ticks chronologically and drops exact duplicates (same instant and price),
 /// which appear where archive files and the live database overlap.
 pub fn merge_ticks(ticks: Vec<Tick>) -> Vec<Tick> {
@@ -179,5 +232,35 @@ mod tests {
             tick(dec!(2), 10),
         ]);
         assert_eq!(merged, vec![tick(dec!(1), 10), tick(dec!(2), 10), tick(dec!(3), 30)]);
+    }
+
+    #[test]
+    fn rising_kline_expands_to_open_low_high_close() {
+        // 2026-08-01T00:00:00Z in microseconds.
+        let csv = "1785542400000000,100,110,95,105,1,1785542459999999,0,0,0,0,0\n";
+        let ticks = parse_binance_klines(csv.as_bytes(), &Pair::new("WETH/USDC")).unwrap();
+        let t0 = 1_785_542_400;
+        assert_eq!(
+            ticks,
+            vec![tick(dec!(100), t0), tick(dec!(95), t0 + 20), tick(dec!(110), t0 + 40), tick(dec!(105), t0 + 59)]
+        );
+    }
+
+    #[test]
+    fn falling_kline_expands_to_open_high_low_close_and_accepts_milliseconds() {
+        let csv = "1704067200000,100,104,90,92,1,1704067259999,0,0,0,0,0\n";
+        let ticks = parse_binance_klines(csv.as_bytes(), &Pair::new("WETH/USDC")).unwrap();
+        let t0 = 1_704_067_200;
+        assert_eq!(
+            ticks,
+            vec![tick(dec!(100), t0), tick(dec!(104), t0 + 20), tick(dec!(90), t0 + 40), tick(dec!(92), t0 + 59)]
+        );
+    }
+
+    #[test]
+    fn short_kline_rows_are_reported_with_their_line() {
+        let csv = "1704067200000,100,104,90,92\n1704067260000,100\n";
+        let err = parse_binance_klines(csv.as_bytes(), &Pair::new("WETH/USDC")).unwrap_err();
+        assert!(format!("{err:#}").contains("line 2"), "error was: {err:#}");
     }
 }

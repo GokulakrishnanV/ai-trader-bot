@@ -41,6 +41,10 @@ struct Args {
     #[arg(long = "data", num_args = 1..)]
     data: Vec<PathBuf>,
 
+    /// Binance 1-minute kline CSVs or directories (see scripts/fetch_binance_klines.sh).
+    #[arg(long = "klines", num_args = 1..)]
+    klines: Vec<PathBuf>,
+
     /// SQLite database whose `ticks` table is replayed too (e.g. `sqlite://data/bot_trader.db`).
     #[arg(long)]
     db: Option<String>,
@@ -126,7 +130,7 @@ async fn main() -> Result<()> {
     let ticks = load(&args, &pair).await?;
     let (first, last) = match (ticks.first(), ticks.last()) {
         (Some(f), Some(l)) => (f.clone(), l.clone()),
-        _ => bail!("no ticks to replay; check --data/--db and --from/--to"),
+        _ => bail!("no ticks to replay; check --data/--klines/--db and --from/--to"),
     };
     let tick_count = ticks.len();
     tracing::info!(ticks = tick_count, "Loaded ticks");
@@ -151,6 +155,7 @@ async fn main() -> Result<()> {
 
 async fn load(args: &Args, pair: &Pair) -> Result<Vec<Tick>> {
     let mut ticks = ticks::load_archives(&args.data, pair, args.price_multiplier)?;
+    ticks.extend(ticks::load_klines(&args.klines, pair)?);
     if let Some(db) = &args.db {
         ticks.extend(ticks::load_db_ticks(db, pair, args.price_multiplier).await?);
     }
