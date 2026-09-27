@@ -11,6 +11,7 @@ use tracing_subscriber::EnvFilter;
 use bot_core::clock::{Clock, SystemClock};
 use bot_core::market::Pair;
 use datasource::evm::{EvmMarketDataSource, PoolMetadata};
+use datasource::pool::{AlloyPoolInspector, discover_pool};
 use notify::notifier::{Severity, Notifier};
 use notify::router::{NotificationRouter, Route};
 use notify::telegram::{ReqwestClient, TelegramNotifier};
@@ -70,6 +71,21 @@ async fn main() -> Result<()> {
     
     let pool_address = Address::from_str(&args.pool_address)
         .context("Invalid pool address format")?;
+
+    // Token order and decimals come from the pool contract, never from config:
+    // a wrong guess silently inverts or mis-scales every price the bot sees.
+    let pool_metadata = discover_pool_metadata(args.rpc_url.expose_secret(), pool_address, &pair)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string().replace(args.rpc_url.expose_secret(), "[REDACTED]")))
+        .context("Pool discovery failed; check BOT_PAIR matches the pool's token symbols")?;
+    tracing::info!(
+        pair = %pair.0,
+        pool = %pool_address,
+        base_decimals = pool_metadata.base_decimals,
+        quote_decimals = pool_metadata.quote_decimals,
+        is_token0_base = pool_metadata.is_token0_base,
+        "Pool discovered on chain"
+    );
     
     let max_window = chrono::TimeDelta::try_minutes(60).unwrap();
     let engine: Box<dyn SignalEngine> = if args.use_ai {
@@ -167,16 +183,7 @@ async fn main() -> Result<()> {
                 let ws = alloy::transports::ws::WsConnect::new(args.rpc_url.expose_secret());
                 match ProviderBuilder::new().connect_ws(ws).await {
                     Ok(provider) => {
-                        let mut pool_map = HashMap::new();
-                        pool_map.insert(
-                            pair.clone(),
-                            PoolMetadata {
-                                address: pool_address,
-                                base_decimals: args.base_decimals,
-                                quote_decimals: args.quote_decimals,
-                                is_token0_base: args.is_token0_base,
-                            },
-                        );
+                        let pool_map = HashMap::from([(pair.clone(), pool_metadata)]);
                         let data_source = EvmMarketDataSource::new_with_metadata(provider, pool_map, clock);
                         
                         tracing::info!("Starting observer stream...");
@@ -201,3 +208,9 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Opens a short-lived RPC connection and reads the pool's token metadata.
+async fn discover_pool_metadata(rpc_url: &str, pool: Address, pair: &Pair) -> Result<PoolMetadata> {
+    let ws = alloy::transports::ws::WsConnect::new(rpc_url);
+    let provider = ProviderBuilder::new().connect_ws(ws).await?;
+    Ok(discover_pool(&AlloyPoolInspector::new(provider), pool, pair).await?)
+}

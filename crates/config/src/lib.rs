@@ -52,21 +52,10 @@ pub struct BotConfig {
     #[arg(long, env = "BOT_POOL_ADDRESS")]
     pub pool_address: String,
 
-    /// The trading pair to monitor (e.g. WETH/USDC)
+    /// The trading pair as BASE/QUOTE using the tokens' on-chain symbols (e.g. WETH/USDC).
+    /// Token order and decimals are read from the pool at startup and checked against this.
     #[arg(long, env = "BOT_PAIR", default_value = "WETH/USDC")]
     pub pair: String,
-
-    /// Base token decimals (e.g. 18 for WETH, 8 for WBTC)
-    #[arg(long, env = "BOT_BASE_DECIMALS", default_value = "18")]
-    pub base_decimals: u8,
-
-    /// Quote token decimals (e.g. 6 for USDC)
-    #[arg(long, env = "BOT_QUOTE_DECIMALS", default_value = "6")]
-    pub quote_decimals: u8,
-
-    /// Whether token0 in the liquidity pool is the base token
-    #[arg(long, env = "BOT_IS_TOKEN0_BASE", default_value = "false")]
-    pub is_token0_base: bool,
 
     /// The SQLite database URL
     #[arg(long, env = "BOT_DB_URL", default_value = "sqlite://bot_trader.db")]
@@ -136,9 +125,6 @@ impl fmt::Debug for BotConfig {
             .field("secrets_file", &self.secrets_file)
             .field("chat_id", &"[REDACTED_CHAT_ID]")
             .field("pair", &self.pair)
-            .field("base_decimals", &self.base_decimals)
-            .field("quote_decimals", &self.quote_decimals)
-            .field("is_token0_base", &self.is_token0_base)
             .field("rsi_period", &self.rsi_period)
             .field("macd_fast", &self.macd_fast)
             .field("macd_slow", &self.macd_slow)
@@ -170,9 +156,6 @@ mod tests {
             secrets_file: "secrets.age".into(),
             chat_id: "123456789".into(),
             pair: "WETH/USDC".into(),
-            base_decimals: 18,
-            quote_decimals: 6,
-            is_token0_base: false,
             rsi_period: 14,
             macd_fast: 12,
             macd_slow: 26,
@@ -206,9 +189,6 @@ mod tests {
             secrets_file: "secrets.age".into(),
             chat_id: "987654321".into(),
             pair: "WBTC/USDC".into(),
-            base_decimals: 8,
-            quote_decimals: 6,
-            is_token0_base: true,
             rsi_period: 14,
             macd_fast: 12,
             macd_slow: 26,

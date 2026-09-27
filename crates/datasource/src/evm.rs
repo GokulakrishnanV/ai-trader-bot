@@ -81,6 +81,9 @@ pub fn compute_uniswap_v3_price(
 }
 
 /// Metadata describing a Uniswap v3 liquidity pool configuration for a pair.
+///
+/// Build it with [`crate::pool::discover_pool`], which reads these facts from
+/// the pool contract; hand-typed values are how prices end up inverted or unscaled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolMetadata {
     /// On-chain contract address of the liquidity pool.
@@ -93,17 +96,6 @@ pub struct PoolMetadata {
     pub is_token0_base: bool,
 }
 
-impl From<Address> for PoolMetadata {
-    fn from(address: Address) -> Self {
-        Self {
-            address,
-            base_decimals: 18,
-            quote_decimals: 6,
-            is_token0_base: false, // Standard Mainnet/Arbitrum USDC (token0) < WETH (token1)
-        }
-    }
-}
-
 /// A live EVM market data source that subscribes to on-chain DEX `Swap` logs via WebSocket RPC.
 ///
 /// Ingests Uniswap v3 swap events and computes token prices in fixed-point decimal base units.
@@ -113,42 +105,7 @@ pub struct EvmMarketDataSource<P, C: Clock = SystemClock> {
     clock: C,
 }
 
-impl<P> EvmMarketDataSource<P, SystemClock> {
-    /// Creates a new [`EvmMarketDataSource`] with the default production [`SystemClock`].
-    ///
-    /// # Arguments
-    /// * `provider` — The alloy EVM provider instance (e.g. WebSocket connection).
-    /// * `pool_map` — Mapping from canonical trading [`Pair`] to its on-chain pool contract [`Address`].
-    ///
-    /// # Returns
-    /// An instantiated [`EvmMarketDataSource`] ready to establish log filters and event streams.
-    pub fn new(provider: P, pool_map: HashMap<Pair, Address>) -> Self {
-        let meta_map = pool_map
-            .into_iter()
-            .map(|(pair, addr)| (pair, PoolMetadata::from(addr)))
-            .collect();
-        Self::new_with_metadata(provider, meta_map, SystemClock)
-    }
-}
-
 impl<P, C: Clock + Clone> EvmMarketDataSource<P, C> {
-    /// Creates a new [`EvmMarketDataSource`] with an injected [`Clock`].
-    ///
-    /// # Arguments
-    /// * `provider` — The alloy EVM provider instance.
-    /// * `pool_map` — Mapping from canonical trading [`Pair`] to its on-chain pool contract [`Address`].
-    /// * `clock` — Clock implementation for timestamping ingested ticks.
-    ///
-    /// # Returns
-    /// An instantiated [`EvmMarketDataSource`] ready to establish log filters and event streams.
-    pub fn new_with_clock(provider: P, pool_map: HashMap<Pair, Address>, clock: C) -> Self {
-        let meta_map = pool_map
-            .into_iter()
-            .map(|(pair, addr)| (pair, PoolMetadata::from(addr)))
-            .collect();
-        Self::new_with_metadata(provider, meta_map, clock)
-    }
-
     /// Creates a new [`EvmMarketDataSource`] with explicit [`PoolMetadata`] per pair.
     ///
     /// # Arguments

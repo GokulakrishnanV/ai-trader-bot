@@ -4,6 +4,7 @@
 pub mod mock;
 pub mod source;
 pub mod evm;
+pub mod pool;
 pub mod csv;
 
 pub use mock::MockMarketDataSource;
