@@ -100,7 +100,7 @@ async fn main() -> Result<()> {
     // Setup CSV Data Source
     let pair = Pair::new("WETH/USDC");
     let csv_source = CsvMarketDataSource::new(PathBuf::from("test_data.csv"));
-    let mut stream = csv_source.subscribe(&[pair.clone()]).await?;
+    let mut stream = csv_source.subscribe(std::slice::from_ref(&pair)).await?;
 
     let mut tick_count = 0;
     while let Some(result) = stream.next().await {

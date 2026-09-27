@@ -214,29 +214,19 @@ mod tests {
         let mut file_count = 0;
         for entry in fs::read_dir(dir.path()).unwrap() {
             let entry = entry.unwrap();
-            if entry.path().is_file() && entry.path().extension().map_or(false, |e| e == "gz") {
+            if entry.path().is_file() && entry.path().extension().is_some_and(|e| e == "gz") {
                 file_count += 1;
             }
         }
         assert_eq!(file_count, 1);
 
-        // Try pruning with 0 days (will delete because modification time is roughly now)
-        archiver.prune_old_archives(0).unwrap();
-
-        let mut file_count_after = 0;
-        for entry in fs::read_dir(dir.path()).unwrap() {
-            let entry = entry.unwrap();
-            if entry.path().is_file() && entry.path().extension().map_or(false, |e| e == "gz") {
-                file_count_after += 1;
-            }
-        }
-        // Since we prune older than "now - 0 days", it might be exact match. Let's prune -1 days (future) to ensure deletion.
+        // A -1 day retention puts the cutoff in the future, so the just-written archive is always older than it.
         archiver.prune_old_archives(-1).unwrap();
 
         let mut file_count_after = 0;
         for entry in fs::read_dir(dir.path()).unwrap() {
             let entry = entry.unwrap();
-            if entry.path().is_file() && entry.path().extension().map_or(false, |e| e == "gz") {
+            if entry.path().is_file() && entry.path().extension().is_some_and(|e| e == "gz") {
                 file_count_after += 1;
             }
         }

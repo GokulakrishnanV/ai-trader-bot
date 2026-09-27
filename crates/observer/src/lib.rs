@@ -8,10 +8,10 @@ pub use observer::{ObserverError};
 mod tests {
     use chrono::{TimeZone, Utc};
 
-    use tokio;
+    
 
     use bot_core::clock::{FakeClock, Timestamp};
-    use bot_core::market::{Pair, Tick, PricePoint};
+    use bot_core::market::{Pair, Tick};
     use datasource::MockMarketDataSource;
     use notify::notifier::{Channel, NotificationKind, Severity};
     use notify::router::{NotificationRouter, Route};

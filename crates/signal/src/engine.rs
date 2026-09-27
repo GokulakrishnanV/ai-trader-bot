@@ -1,7 +1,6 @@
 //! `SignalEngine` — pure dislocation detection. No I/O, no real clock, no
 //! logging. See blueprint §2.5 and §6 tests 4–7.
 
-use bot_core::clock::Timestamp;
 use bot_core::math;
 use bot_core::market::{Pair, TradeRecommendation};
 use chrono::TimeDelta;
@@ -162,11 +161,10 @@ pub fn extract_minute_buckets(history: &[PricePoint], current: &PricePoint) -> V
                     }
                     buckets.push(tick.price);
                     current_bucket_minute = Some(minute);
-                } else if minute == prev_minute {
-                    if let Some(last) = buckets.last_mut() {
+                } else if minute == prev_minute
+                    && let Some(last) = buckets.last_mut() {
                         *last = tick.price;
                     }
-                }
             }
         }
     }
@@ -516,7 +514,7 @@ impl SignalEngine for AiSignalEngine {
         // Probability thresholding:
         // Attempt to extract probability slice from outputs[1] if present.
         let prob_up: Option<f32> = if outputs.len() > 1 {
-            outputs.get(1).and_then(|out| {
+            outputs.values().nth(1).and_then(|out| {
                 out.try_extract_tensor::<f32>().ok().and_then(|tensor| {
                     tensor.1.get(1).copied()
                 })
@@ -526,7 +524,7 @@ impl SignalEngine for AiSignalEngine {
         };
 
         let discrete_label = if prob_up.is_none() {
-            outputs.first().and_then(|output_value| {
+            outputs.values().next().and_then(|output_value| {
                 output_value.try_extract_tensor::<i64>().ok().and_then(|t| t.1.first().copied())
             })
         } else {
@@ -562,7 +560,7 @@ mod tests {
     use bot_core::market::{Pair, TradeRecommendation};
 
     use crate::engine::{
-        calculate_macd, calculate_rsi, extract_minute_buckets, QuantSignalEngine, SignalEngine,
+        calculate_macd, calculate_rsi, extract_minute_buckets, SignalEngine,
         TwapSignalEngine,
     };
     use bot_core::market::{MarketWindow, PricePoint};

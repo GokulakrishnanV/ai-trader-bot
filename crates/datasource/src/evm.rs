@@ -1,7 +1,7 @@
 use async_trait::async_trait;
-use bot_core::clock::{Clock, SystemClock, Timestamp};
+use bot_core::clock::{Clock, SystemClock};
 use bot_core::market::{Pair, Tick};
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, MathematicalOps};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_stream::StreamExt;
@@ -53,8 +53,9 @@ pub fn compute_uniswap_v3_price(
 
     // Decompose Q64.96 into integer quotient and fractional remainder to avoid Decimal overflow
     let q96_mask = (U256::from(1) << 96) - U256::from(1);
-    let int_part = (sqrt_price >> 96).to::<u64>();
-    let frac_part = (sqrt_price & q96_mask).to::<u128>();
+    // Checked conversions: an out-of-range sqrtPriceX96 yields None rather than a panic.
+    let int_part = u64::try_from(sqrt_price >> 96).ok()?;
+    let frac_part = u128::try_from(sqrt_price & q96_mask).ok()?;
 
     let q48_dec = Decimal::from(281_474_976_710_656_u64); // 2^48
     let frac_ratio = Decimal::from(frac_part)
@@ -254,8 +255,8 @@ mod tests {
     fn test_compute_uniswap_v3_price_valid_weth_usdc_token0_quote() {
         // sqrtPrice for $2500 USDC per WETH where token0 = USDC (6 dec), token1 = WETH (18 dec)
         // raw_price = token1 / token0 = 10^18 / (2500 * 10^6) = 400,000,000
-        // sqrtPrice = sqrt(400_000_000) * 2^96 = 20,000 * 2^96 = 1584563250285286751870879006720
-        let sqrt_p = U256::from_str_radix("1584563250285286751870879006720", 10).unwrap();
+        // sqrtPrice = sqrt(400_000_000) * 2^96 = 20,000 * 2^96 = 1584563250285286751870879006720000
+        let sqrt_p = U256::from_str_radix("1584563250285286751870879006720000", 10).unwrap();
         let price = compute_uniswap_v3_price(sqrt_p, 18, 6, false);
         assert!(price.is_some());
         let p = price.unwrap();

@@ -7,16 +7,14 @@ use std::collections::HashMap;
 use std::env;
 use std::str::FromStr;
 use tracing_subscriber::EnvFilter;
-use chrono::Utc;
 
-use bot_core::clock::{Clock, SystemClock, Timestamp};
+use bot_core::clock::{Clock, SystemClock};
 use bot_core::market::Pair;
 use datasource::evm::{EvmMarketDataSource, PoolMetadata};
 use notify::notifier::{Severity, Notifier};
 use notify::router::{NotificationRouter, Route};
 use notify::telegram::{ReqwestClient, TelegramNotifier};
 use observer::observer::Observer;
-use rust_decimal::Decimal;
 use secrets::age_store::AgeFileSecretStore;
 use secrets::store::{SecretKey, SecretStore};
 use signal::engine::{AiSignalEngine, QuantSignalEngine, SignalEngine};
@@ -65,7 +63,7 @@ async fn main() -> Result<()> {
     let router = NotificationRouter::new(
         vec![route], 
         chrono::TimeDelta::try_minutes(5).unwrap(),
-        clock.clone()
+        clock
     );
 
     let pair = Pair::new(&args.pair);
@@ -134,7 +132,7 @@ async fn main() -> Result<()> {
     let retention = args.archive_retention_days;
     
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    let archiver_clock = clock.clone();
+    let archiver_clock = clock;
 
     let archiver_handle = tokio::spawn(async move {
         tracing::info!("Archiver task started. Interval: {}s, Cutoff: {} days, Retention: {} days", interval, cutoff, retention);
@@ -179,7 +177,7 @@ async fn main() -> Result<()> {
                                 is_token0_base: args.is_token0_base,
                             },
                         );
-                        let data_source = EvmMarketDataSource::new_with_metadata(provider, pool_map, clock.clone());
+                        let data_source = EvmMarketDataSource::new_with_metadata(provider, pool_map, clock);
                         
                         tracing::info!("Starting observer stream...");
                         if let Err(e) = observer.run_stream(&data_source, &pairs).await {

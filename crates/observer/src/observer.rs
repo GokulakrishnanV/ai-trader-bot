@@ -1,7 +1,7 @@
 use bot_core::clock::Clock;
 use bot_core::market::{MarketWindow, Pair, PricePoint, Tick};
 use bot_core::clock::Timestamp;
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{TimeZone, Utc};
 use datasource::MarketDataSource;
 use futures::StreamExt;
 use notify::notifier::{Notification, NotificationKind, Severity};
@@ -9,7 +9,7 @@ use notify::router::NotificationRouter;
 use signal::engine::SignalEngine;
 use executor::paper::Executor;
 use thiserror::Error;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use rust_decimal::Decimal;
 use sqlx::{sqlite::SqlitePoolOptions, SqlitePool, Row};
 use std::str::FromStr;
@@ -52,7 +52,7 @@ async fn flush_batch(pool: &SqlitePool, batch: &mut Vec<Tick>) {
         }
     };
 
-    let to_insert: Vec<Tick> = batch.drain(..).collect();
+    let to_insert: Vec<Tick> = std::mem::take(batch);
     let mut commit_failed = false;
 
     for tick in &to_insert {
@@ -72,12 +72,11 @@ async fn flush_batch(pool: &SqlitePool, batch: &mut Vec<Tick>) {
         }
     }
 
-    if !commit_failed {
-        if let Err(e) = tx.commit().await {
+    if !commit_failed
+        && let Err(e) = tx.commit().await {
             tracing::error!("Failed to commit SQLite tick batch: {}", e);
             commit_failed = true;
         }
-    }
 
     if commit_failed {
         tracing::warn!("Batch commit failed; retaining uncommitted ticks for retry");
@@ -156,15 +155,14 @@ where
             let price_str: String = row.get("price");
             let ts_secs: i64 = row.get("timestamp_secs");
 
-            if let Ok(price) = Decimal::from_str(&price_str) {
-                if let Some(utc_dt) = Utc.timestamp_opt(ts_secs, 0).single() {
+            if let Ok(price) = Decimal::from_str(&price_str)
+                && let Some(utc_dt) = Utc.timestamp_opt(ts_secs, 0).single() {
                     let point = PricePoint {
                         price,
                         ts: Timestamp::from_utc(utc_dt),
                     };
                     buffers.entry(Pair::new(pair_str)).or_default().push(point);
                 }
-            }
         }
 
         // Setup background batch write channel with bounded capacity
@@ -245,11 +243,10 @@ where
         };
 
         // Persist to SQLite asynchronously via bounded channel (0ms latency to trading execution)
-        if let Some(ref tx) = self.db_tx {
-            if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(tick.clone()) {
+        if let Some(ref tx) = self.db_tx
+            && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(tick.clone()) {
                 tracing::warn!("Observer persistence channel full (10,000 capacity); dropping tick from SQLite write queue");
             }
-        }
 
         let window = MarketWindow {
             pair: tick.pair.clone(),

@@ -113,7 +113,7 @@ impl fmt::Debug for BotConfig {
             let scheme_end = proto_end + 3;
             let scheme = &raw[..scheme_end];
             let rest = &raw[scheme_end..];
-            let (host_port, has_path_or_query) = match rest.find(|c| c == '/' || c == '?') {
+            let (host_port, has_path_or_query) = match rest.find(['/', '?']) {
                 Some(idx) => (&rest[..idx], true),
                 None => (rest, false),
             };

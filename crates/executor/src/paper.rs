@@ -33,14 +33,20 @@ pub trait Executor: Send + Sync {
     /// * Returns [`ExecutionError::InsufficientFunds`] if the simulated balance is zero or inadequate to execute the order.
     /// * Returns [`ExecutionError::MathOverflow`] if price or balance arithmetic overflows fixed-point representation.
     /// * Returns [`ExecutionError::Database`] if SQLite balance or trade queries fail.
-    async fn execute(&self, signal: &Signal) -> Result<(), ExecutionError>;
+    fn execute(&self, signal: &Signal) -> impl Future<Output = Result<(), ExecutionError>> + Send;
 
     /// Called on every new tick so the executor can manage real-time risk controls (Stop-Loss and Drawdown).
     ///
     /// # Arguments
     /// * `tick` — The latest market tick with price in quote units (e.g. USDC per token).
-    async fn update_tick(&self, _tick: &bot_core::market::Tick) -> Result<(), ExecutionError> {
-        Ok(())
+    ///
+    /// # Errors
+    /// Implementation-defined; the default does nothing and always returns `Ok(())`.
+    fn update_tick(
+        &self,
+        _tick: &bot_core::market::Tick,
+    ) -> impl Future<Output = Result<(), ExecutionError>> + Send {
+        async { Ok(()) }
     }
 }
 
@@ -51,6 +57,53 @@ pub struct PaperTrader<C: Clock = SystemClock> {
     stop_loss_pct: Decimal,
     max_drawdown_pct: Decimal,
     clock: C,
+}
+
+/// Current `portfolio_balances` layout: `base_balance` holds the base asset (e.g. WETH),
+/// `quote_balance` holds the quote asset (e.g. USDC).
+const BALANCE_LAYOUT_VERSION: i64 = 1;
+
+/// Brings an existing paper database to [`BALANCE_LAYOUT_VERSION`] exactly once.
+///
+/// Every release before versioning stored USDC in `base_balance` and WETH in `quote_balance`.
+/// The first release to use the base/quote layout never compiled, so no unversioned database
+/// was ever written in the current layout: an unversioned `portfolio_balances` table is always
+/// legacy and has its two columns swapped. A fresh database is simply stamped current.
+///
+/// # Errors
+/// Returns [`ExecutionError::Database`] if inspecting, swapping, or stamping the schema fails;
+/// the transaction is rolled back so balances are never left half-migrated.
+async fn migrate_balance_layout(pool: &SqlitePool) -> Result<(), ExecutionError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS executor_schema (version INTEGER NOT NULL)")
+        .execute(&mut *tx)
+        .await?;
+    let version: Option<i64> = sqlx::query_scalar("SELECT version FROM executor_schema")
+        .fetch_optional(&mut *tx)
+        .await?;
+    if version.is_none() {
+        let legacy_table: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'portfolio_balances'",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        if legacy_table.is_some() {
+            // SQLite evaluates every SET expression against the pre-update row, so this is a true swap.
+            let swapped = sqlx::query(
+                "UPDATE portfolio_balances SET base_balance = quote_balance, quote_balance = base_balance",
+            )
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            tracing::warn!(rows = swapped, "Migrated legacy paper balances to base/quote layout");
+        }
+        sqlx::query("INSERT INTO executor_schema (version) VALUES (?)")
+            .bind(BALANCE_LAYOUT_VERSION)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 impl PaperTrader<SystemClock> {
@@ -112,6 +165,8 @@ impl<C: Clock> PaperTrader<C> {
                 max_drawdown_pct
             )));
         }
+        migrate_balance_layout(&pool).await?;
+
         // Create tables
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS portfolio_balances (
@@ -233,6 +288,8 @@ impl<C: Clock> Executor for PaperTrader<C> {
         .bind(&pair_str)
         .fetch_one(&mut *tx)
         .await?;
+        let base_balance_str: String = balance_row.get("base_balance");
+        let quote_balance_str: String = balance_row.get("quote_balance");
 
         let base_balance: Decimal = Decimal::from_str(&base_balance_str).map_err(|e| {
             ExecutionError::Database(sqlx::Error::Decode(Box::new(e)))
@@ -294,12 +351,12 @@ impl<C: Clock> Executor for PaperTrader<C> {
         }
 
         // Check Stop Loss on open base asset position
-        if !should_freeze && base_balance > Decimal::ZERO {
-            if let Some(ep_str) = entry_price_str {
-                if let Ok(entry_price) = ep_str.parse::<Decimal>() {
+        if !should_freeze && base_balance > Decimal::ZERO
+            && let Some(ep_str) = entry_price_str
+                && let Ok(entry_price) = ep_str.parse::<Decimal>() {
                     let sl_factor = Decimal::ONE - self.stop_loss_pct;
-                    if let Some(sl_threshold) = entry_price.checked_mul(sl_factor) {
-                        if tick.price < sl_threshold {
+                    if let Some(sl_threshold) = entry_price.checked_mul(sl_factor)
+                        && tick.price < sl_threshold {
                             tracing::warn!(
                                 "🚨 STOP LOSS TRIGGERED! Price {} dropped below threshold {} (Entry: {}). Emergency Sell.",
                                 tick.price,
@@ -308,10 +365,7 @@ impl<C: Clock> Executor for PaperTrader<C> {
                             );
                             should_stop_loss = true;
                         }
-                    }
                 }
-            }
-        }
 
         if should_freeze || should_stop_loss {
             // Execute emergency SELL if holding base asset (WETH)
@@ -407,6 +461,8 @@ impl<C: Clock> Executor for PaperTrader<C> {
         .bind(&pair_str)
         .fetch_one(&mut *tx)
         .await?;
+        let base_balance_str: String = row.get("base_balance");
+        let quote_balance_str: String = row.get("quote_balance");
 
         let mut base_balance: Decimal = Decimal::from_str(&base_balance_str).map_err(|e| {
             ExecutionError::Database(sqlx::Error::Decode(Box::new(e)))
@@ -869,6 +925,77 @@ mod tests {
         // 100% max drawdown
         let res4 = PaperTrader::new(pool.clone(), dec!(2.0), dec!(100.0)).await;
         assert!(matches!(res4, Err(ExecutionError::InvalidRiskParameter(_))));
+    }
+
+    /// A single-connection pool, so every query sees the same in-memory database.
+    async fn single_conn_memory_pool() -> SqlitePool {
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap()
+    }
+
+    /// Creates the pre-versioning schema, where `base_balance` held USDC and `quote_balance` held WETH.
+    async fn seed_legacy_balances(pool: &SqlitePool, usdc: &str, weth: &str) {
+        sqlx::query(
+            "CREATE TABLE portfolio_balances (
+                pair TEXT PRIMARY KEY,
+                base_balance TEXT NOT NULL,
+                quote_balance TEXT NOT NULL
+            )",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO portfolio_balances VALUES ('WETH/USDC', ?, ?)")
+            .bind(usdc)
+            .bind(weth)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn balances(pool: &SqlitePool, pair: &str) -> (Decimal, Decimal) {
+        let row = sqlx::query("SELECT base_balance, quote_balance FROM portfolio_balances WHERE pair = ?")
+            .bind(pair)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let base: String = row.get("base_balance");
+        let quote: String = row.get("quote_balance");
+        (base.parse().unwrap(), quote.parse().unwrap())
+    }
+
+    #[tokio::test]
+    async fn legacy_balances_are_swapped_into_base_quote_layout() {
+        let pool = single_conn_memory_pool().await;
+        seed_legacy_balances(&pool, "9500.5", "0.25").await;
+
+        PaperTrader::new(pool.clone(), dec!(2.0), dec!(10.0)).await.unwrap();
+
+        assert_eq!(balances(&pool, "WETH/USDC").await, (dec!(0.25), dec!(9500.5)));
+    }
+
+    #[tokio::test]
+    async fn legacy_migration_runs_exactly_once() {
+        let pool = single_conn_memory_pool().await;
+        seed_legacy_balances(&pool, "10000.0", "0.0").await;
+
+        PaperTrader::new(pool.clone(), dec!(2.0), dec!(10.0)).await.unwrap();
+        PaperTrader::new(pool.clone(), dec!(2.0), dec!(10.0)).await.unwrap();
+
+        assert_eq!(balances(&pool, "WETH/USDC").await, (dec!(0.0), dec!(10000.0)));
+    }
+
+    #[tokio::test]
+    async fn fresh_database_seeds_zero_base_and_ten_thousand_quote() {
+        let pool = single_conn_memory_pool().await;
+
+        PaperTrader::new(pool.clone(), dec!(2.0), dec!(10.0)).await.unwrap();
+        PaperTrader::new(pool.clone(), dec!(2.0), dec!(10.0)).await.unwrap();
+
+        assert_eq!(balances(&pool, "WETH/USDC").await, (dec!(0.0), dec!(10000.0)));
     }
 }
 

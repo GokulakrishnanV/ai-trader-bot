@@ -1559,6 +1559,7 @@ dependencies = [
  "bot_core",
  "chrono",
  "clap",
+ "config",
  "datasource",
  "dotenvy",
  "executor",
@@ -1800,6 +1801,12 @@ dependencies = [
 [[package]]
 name = "config"
 version = "0.1.0"
+dependencies = [
+ "clap",
+ "rust_decimal",
+ "secrecy",
+ "serde",
+]
 
 [[package]]
 name = "const-hex"
@@ -2095,6 +2102,7 @@ dependencies = [
  "csv",
  "futures",
  "rust_decimal",
+ "rust_decimal_macros",
  "serde",
  "thiserror 2.0.18",
  "tokio",
@@ -5382,6 +5390,7 @@ dependencies = [
  "ort",
  "rust_decimal",
  "rust_decimal_macros",
+ "thiserror 2.0.18",
  "tracing",
 ]
 

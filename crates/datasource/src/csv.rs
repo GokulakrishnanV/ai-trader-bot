@@ -1,5 +1,4 @@
 use crate::source::{MarketDataSource, TickStream, DataError};
-use anyhow::Context;
 use bot_core::clock::Timestamp;
 use bot_core::market::{Pair, Tick};
 use chrono::{TimeZone, Utc};
@@ -8,7 +7,6 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::fs::File;
 use std::path::PathBuf;
-use std::pin::Pin;
 
 #[derive(Deserialize)]
 struct CsvTick {

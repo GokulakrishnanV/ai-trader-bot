@@ -523,6 +523,10 @@ mod tests {
             async fn send(&self, _msg: &Notification) -> Result<(), NotifyError> {
                 Err(NotifyError::Send("transport down".to_string()))
             }
+
+            fn channel(&self) -> Channel {
+                Channel::Telegram
+            }
         }
 
         let spy = SpyNotifier::new(Channel::Telegram);
