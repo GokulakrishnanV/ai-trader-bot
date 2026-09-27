@@ -19,3 +19,7 @@ __pycache__
 
 .env
 data/
+
+# Recorded market data and live databases
+/archives/
+/bot_trader.db*
