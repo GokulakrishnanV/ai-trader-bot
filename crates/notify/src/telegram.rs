@@ -2,7 +2,9 @@ use async_trait::async_trait;
 use secrecy::{ExposeSecret, Secret};
 use serde::Serialize;
 
+use crate::describe::describe_signal;
 use crate::notifier::{Channel, Notification, NotificationKind, Notifier, NotifyError};
+use bot_core::market::TradeRecommendation;
 
 /// Internal trait to allow mocking the HTTP client in tests without spinning up a server.
 #[async_trait]
@@ -79,14 +81,11 @@ impl<C: HttpClient> Notifier for TelegramNotifier<C> {
     async fn send(&self, msg: &Notification) -> Result<(), NotifyError> {
         let text = match &msg.kind {
             NotificationKind::Signal(signal) => {
-                format!(
-                    "🚨 *Signal Fired!*\nPair: `{}`\nRecommendation: `{:?}`\nPrice: `{}`\nMagnitude: `{}%`\nElapsed: `{}s`",
-                    signal.pair.0,
-                    signal.recommendation,
-                    signal.price,
-                    signal.magnitude_pct,
-                    signal.elapsed.num_seconds()
-                )
+                let marker = match signal.recommendation {
+                    TradeRecommendation::Buy => "🟢",
+                    TradeRecommendation::Sell => "🔴",
+                };
+                format!("{marker} {}", describe_signal(signal))
             }
             NotificationKind::System(system_msg) => {
                 format!("🔧 *System Message*\n{}", system_msg)
@@ -127,9 +126,8 @@ impl<C: HttpClient> Notifier for TelegramNotifier<C> {
 mod tests {
     use super::*;
     use crate::notifier::Severity;
-    use chrono::TimeDelta;
     use rust_decimal::Decimal;
-    use signal::engine::Signal;
+    use signal::engine::{Signal, SignalReason};
     use bot_core::market::{Pair, TradeRecommendation};
     use std::sync::Arc;
     use tokio::sync::Mutex;
@@ -168,9 +166,11 @@ mod tests {
         let signal = Signal {
             pair: Pair::new("WETH/USDC"),
             price: Decimal::new(2000, 0),
-            magnitude_pct: Decimal::new(50000, 4), // 5.0000
-            elapsed: TimeDelta::try_seconds(60).unwrap(),
             recommendation: TradeRecommendation::Sell,
+            reason: SignalReason::Momentum {
+                rsi: Decimal::new(741, 1),
+                macd_histogram: Decimal::new(-51, 2),
+            },
         };
 
         let msg = Notification {
@@ -189,10 +189,11 @@ mod tests {
         assert_eq!(payload["parse_mode"], "Markdown");
         
         let text = payload["text"].as_str().unwrap();
-        assert!(text.contains("5.0000%"));
-        assert!(text.contains("60s"));
-        assert!(text.contains("WETH/USDC"));
-        assert!(text.contains("Sell"));
+        assert_eq!(
+            text,
+            "🔴 SELL WETH/USDC at 2000\n\
+             Why: RSI 74.1 is overbought (above 70) and MACD histogram -0.51 shows momentum turning down."
+        );
     }
 
     struct FailingHttpClient;

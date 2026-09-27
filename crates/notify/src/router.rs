@@ -474,7 +474,7 @@ mod tests {
     #[tokio::test]
     async fn multi_pair_signals_do_not_suppress_each_other() {
         use bot_core::market::{Pair, TradeRecommendation};
-        use signal::engine::Signal;
+        use signal::engine::{Signal, SignalReason};
         use rust_decimal::Decimal;
 
         let spy = SpyNotifier::new(Channel::Telegram);
@@ -490,9 +490,8 @@ mod tests {
             kind: NotificationKind::Signal(Signal {
                 pair: Pair::new("WETH/USDC"),
                 price: Decimal::new(2000, 0),
-                magnitude_pct: Decimal::new(5, 0),
-                elapsed: TimeDelta::seconds(10),
                 recommendation: TradeRecommendation::Buy,
+                reason: SignalReason::Model { prob_up: None },
             }),
         };
 
@@ -501,9 +500,8 @@ mod tests {
             kind: NotificationKind::Signal(Signal {
                 pair: Pair::new("WBTC/USDC"),
                 price: Decimal::new(60000, 0),
-                magnitude_pct: Decimal::new(5, 0),
-                elapsed: TimeDelta::seconds(10),
                 recommendation: TradeRecommendation::Buy,
+                reason: SignalReason::Model { prob_up: None },
             }),
         };
 

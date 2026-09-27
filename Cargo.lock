@@ -3737,6 +3737,7 @@ dependencies = [
  "chrono",
  "reqwest 0.12.28",
  "rust_decimal",
+ "rust_decimal_macros",
  "secrecy",
  "serde",
  "serde_json",

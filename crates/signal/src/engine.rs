@@ -18,24 +18,50 @@ pub enum SignalError {
     Io(#[from] std::io::Error),
 }
 
-/// A fired dislocation signal. Carries data, not a pre-formatted message —
-/// composing the human-readable reason is the notifier's job, not this pure
-/// engine's.
+/// A fired trading signal. Carries data, not a pre-formatted message —
+/// composing the human-readable explanation is the notifier's job, not this
+/// pure engine's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signal {
     /// The trading pair this signal is for.
     pub pair: Pair,
-    /// The current price at the time of the signal.
+    /// Price at the time of the signal, in quote-per-base units (e.g. USDC per WETH).
     pub price: Decimal,
-    /// Signed percentage change from `reference` to `current`, rounded to 4
-    /// decimal places by [`math::pct_change`] (e.g. `5.0000` for a 5% rise,
-    /// `-5.0000` for a 5% drop).
-    pub magnitude_pct: Decimal,
-    /// Elapsed time from `reference.ts` to `current.ts`. Always
-    /// non-negative — see [`SignalEngine::evaluate`]'s contract.
-    pub elapsed: TimeDelta,
-    /// The recommended action based on the signal logic.
+    /// The recommended action.
     pub recommendation: TradeRecommendation,
+    /// Why the engine fired: the indicator values that met its rule.
+    pub reason: SignalReason,
+}
+
+/// The engine-specific evidence behind a [`Signal`], so an alert can say
+/// *why* it fired rather than just *that* it fired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalReason {
+    /// [`TwapSignalEngine`]: price deviated from its time-weighted average.
+    TwapDeviation {
+        /// Time-weighted average price over the window, quote-per-base.
+        twap: Decimal,
+        /// Signed % deviation of the current price from `twap`, 4 dp
+        /// (e.g. `-5.0000` = 5% below average).
+        deviation_pct: Decimal,
+        /// Time spanned by the averaged window (oldest tick to current).
+        span: TimeDelta,
+    },
+    /// [`QuantSignalEngine`]: RSI extreme confirmed by MACD momentum, on the
+    /// 1-minute bar that just closed.
+    Momentum {
+        /// RSI of 1-minute closes, dimensionless in `[0, 100]`.
+        rsi: Decimal,
+        /// MACD line minus its signal line, in quote-per-base price units;
+        /// positive = upward momentum.
+        macd_histogram: Decimal,
+    },
+    /// [`AiSignalEngine`]: the model's forecast on the bar that just closed.
+    Model {
+        /// Model probability that price is higher at the forecast horizon, in
+        /// `[0, 1]`; `None` if the model exports only a class label.
+        prob_up: Option<Decimal>,
+    },
 }
 
 /// Pure detection logic: takes market state in, returns an optional signal
@@ -126,9 +152,12 @@ impl SignalEngine for TwapSignalEngine {
             Some(Signal {
                 pair: window.pair.clone(),
                 price: window.current.price,
-                magnitude_pct,
-                elapsed: total_elapsed,
                 recommendation,
+                reason: SignalReason::TwapDeviation {
+                    twap,
+                    deviation_pct: magnitude_pct,
+                    span: total_elapsed,
+                },
             })
         } else {
             None
@@ -170,6 +199,58 @@ pub fn extract_minute_buckets(history: &[PricePoint], current: &PricePoint) -> V
     }
 
     buckets
+}
+
+/// Returns the closes of every completed 1-minute bar, but only on the tick
+/// that opens a new bar; `None` while the current bar is still forming.
+///
+/// Indicators are evaluated on closed bars only: a forming bar's close changes
+/// with every tick, so a rule evaluated mid-bar flickers on and off and fires
+/// repeatedly for one market move.
+///
+/// # Arguments
+/// * `history` — prior ticks in chronological order.
+/// * `current` — the newest tick.
+///
+/// # Returns
+/// Closing prices (quote-per-base) of the closed bars, oldest first, with
+/// missing minutes forward-filled as in [`extract_minute_buckets`].
+pub fn closed_bars_at_bar_open(history: &[PricePoint], current: &PricePoint) -> Option<Vec<Decimal>> {
+    let last = history.last()?;
+    if current.ts.timestamp() / 60 <= last.ts.timestamp() / 60 {
+        return None;
+    }
+    let mut closes = extract_minute_buckets(history, current);
+    // The final bucket is the bar `current` just opened; it has not closed yet.
+    closes.pop();
+    Some(closes)
+}
+
+/// Fires only when `condition` holds on the latest closed bar but did not
+/// hold (with the same recommendation) on the bar before it.
+///
+/// This turns a level ("RSI is below 30") into an event ("RSI just crossed
+/// below 30"), so one market setup produces one alert and one order instead
+/// of one per bar for as long as it lasts.
+///
+/// # Arguments
+/// * `closes` — closed-bar closing prices, oldest first.
+/// * `condition` — the strategy rule, evaluated on a prefix of `closes`.
+///
+/// # Returns
+/// The rule's output for the latest bar if it is a new recommendation.
+pub fn fire_on_transition<T>(
+    closes: &[Decimal],
+    condition: impl Fn(&[Decimal]) -> Option<(TradeRecommendation, T)>,
+) -> Option<(TradeRecommendation, T)> {
+    let (_, previous) = closes.split_last()?;
+    let (recommendation, evidence) = condition(closes)?;
+    let previous_recommendation = if previous.is_empty() {
+        None
+    } else {
+        condition(previous).map(|(rec, _)| rec)
+    };
+    (previous_recommendation != Some(recommendation)).then_some((recommendation, evidence))
 }
 
 fn calculate_rsi(prices: &[Decimal], period: usize) -> Option<Decimal> {
@@ -304,55 +385,51 @@ impl QuantSignalEngine {
     }
 }
 
-impl SignalEngine for QuantSignalEngine {
-    fn evaluate(&self, window: &MarketWindow<'_>) -> Option<Signal> {
-        if window.history.is_empty() {
+/// RSI at or below this level marks an oversold market (Wilder's standard band).
+pub const RSI_OVERSOLD: u32 = 30;
+/// RSI at or above this level marks an overbought market (Wilder's standard band).
+pub const RSI_OVERBOUGHT: u32 = 70;
+
+impl QuantSignalEngine {
+    /// The strategy rule on closed bars: Buy when oversold (RSI < 30) with
+    /// upward MACD momentum (histogram > 0); Sell when overbought (RSI > 70)
+    /// with downward momentum (histogram < 0).
+    ///
+    /// # Returns
+    /// The recommendation and its evidence, or `None` if neither setup holds
+    /// or there are too few bars to warm up the indicators.
+    fn momentum_rule(&self, closes: &[Decimal]) -> Option<(TradeRecommendation, SignalReason)> {
+        let min_bars = std::cmp::max(self.rsi_period, self.macd_slow + self.macd_signal);
+        if closes.len() <= min_bars {
             return None;
         }
+        let rsi = calculate_rsi(closes, self.rsi_period)?;
+        let (macd, macd_signal) = calculate_macd(closes, self.macd_fast, self.macd_slow, self.macd_signal)?;
+        let macd_histogram = macd - macd_signal;
 
-        let buckets = extract_minute_buckets(window.history, &window.current);
-
-        // We need enough buckets to calculate MACD (slow_period + signal_period)
-        let min_buckets = std::cmp::max(self.rsi_period, self.macd_slow + self.macd_signal);
-        if buckets.len() <= min_buckets {
-            return None; // Not enough data
-        }
-
-        let rsi = calculate_rsi(&buckets, self.rsi_period)?;
-        let (macd, macd_signal) = calculate_macd(&buckets, self.macd_fast, self.macd_slow, self.macd_signal)?;
-
-        // Strategy:
-        // Buy if RSI < 30 (Oversold) AND MACD > Signal (Bullish crossover momentum)
-        // Sell if RSI > 70 (Overbought) AND MACD < Signal (Bearish crossover momentum)
-
-        let is_oversold = rsi < Decimal::from(30);
-        let is_overbought = rsi > Decimal::from(70);
-        let is_bullish_macd = macd > macd_signal;
-        let is_bearish_macd = macd < macd_signal;
-
-        let recommendation = if is_oversold && is_bullish_macd {
-            Some(TradeRecommendation::Buy)
-        } else if is_overbought && is_bearish_macd {
-            Some(TradeRecommendation::Sell)
+        let recommendation = if rsi < Decimal::from(RSI_OVERSOLD) && macd_histogram > Decimal::ZERO {
+            TradeRecommendation::Buy
+        } else if rsi > Decimal::from(RSI_OVERBOUGHT) && macd_histogram < Decimal::ZERO {
+            TradeRecommendation::Sell
         } else {
-            None
+            return None;
         };
+        Some((recommendation, SignalReason::Momentum { rsi, macd_histogram }))
+    }
+}
 
-        if let Some(rec) = recommendation {
-            let first_tick = window.history.first()?;
-            let total_elapsed = window.current.ts - first_tick.ts;
-            let magnitude_pct = math::pct_change(first_tick.price, window.current.price).ok()?;
-            
-            Some(Signal {
-                pair: window.pair.clone(),
-                price: window.current.price,
-                magnitude_pct,
-                elapsed: total_elapsed,
-                recommendation: rec,
-            })
-        } else {
-            None
-        }
+impl SignalEngine for QuantSignalEngine {
+    /// Evaluates once per closed 1-minute bar and fires only when a setup
+    /// first appears — see [`closed_bars_at_bar_open`] and [`fire_on_transition`].
+    fn evaluate(&self, window: &MarketWindow<'_>) -> Option<Signal> {
+        let closes = closed_bars_at_bar_open(window.history, &window.current)?;
+        let (recommendation, reason) = fire_on_transition(&closes, |c| self.momentum_rule(c))?;
+        Some(Signal {
+            pair: window.pair.clone(),
+            price: window.current.price,
+            recommendation,
+            reason,
+        })
     }
 }
 
@@ -445,24 +522,24 @@ impl AiSignalEngine {
     }
 }
 
-impl SignalEngine for AiSignalEngine {
-    fn evaluate(&self, window: &MarketWindow<'_>) -> Option<Signal> {
-        if window.history.is_empty() {
+impl AiSignalEngine {
+    /// Runs the model on features of the latest closed bar and maps its output
+    /// through [`classify_recommendation`].
+    ///
+    /// # Returns
+    /// The recommendation and the model's up-probability, or `None` if the
+    /// model is not confident, inference fails, or indicators cannot warm up.
+    fn model_rule(&self, closes: &[Decimal]) -> Option<(TradeRecommendation, SignalReason)> {
+        let min_bars = std::cmp::max(self.rsi_period, self.macd_slow + self.macd_signal);
+        if closes.len() <= min_bars {
             return None;
         }
 
-        let buckets = extract_minute_buckets(window.history, &window.current);
-
-        let min_buckets = std::cmp::max(self.rsi_period, self.macd_slow + self.macd_signal);
-        if buckets.len() <= min_buckets {
-            return None; 
-        }
-
-        let rsi = calculate_rsi(&buckets, self.rsi_period)?;
-        let (macd, macd_signal) = calculate_macd(&buckets, self.macd_fast, self.macd_slow, self.macd_signal)?;
+        let rsi = calculate_rsi(closes, self.rsi_period)?;
+        let (macd, macd_signal) = calculate_macd(closes, self.macd_fast, self.macd_slow, self.macd_signal)?;
         let macd_diff = macd - macd_signal;
         
-        let price_f32: f32 = window.current.price.try_into().ok()?;
+        let price_f32: f32 = (*closes.last()?).try_into().ok()?;
         let rsi_f32: f32 = rsi.try_into().ok()?;
         let macd_f32: f32 = macd.try_into().ok()?;
         let signal_f32: f32 = macd_signal.try_into().ok()?;
@@ -531,23 +608,24 @@ impl SignalEngine for AiSignalEngine {
             None
         };
 
-        let recommendation = classify_recommendation(prob_up, discrete_label);
+        let recommendation = classify_recommendation(prob_up, discrete_label)?;
+        let prob_up = prob_up.and_then(|p| Decimal::try_from(p).ok()).map(|p| p.round_dp(4));
+        Some((recommendation, SignalReason::Model { prob_up }))
+    }
+}
 
-        if let Some(rec) = recommendation {
-            let first_tick = window.history.first()?;
-            let total_elapsed = window.current.ts - first_tick.ts;
-            let magnitude_pct = math::pct_change(first_tick.price, window.current.price).ok()?;
-            
-            Some(Signal {
-                pair: window.pair.clone(),
-                price: window.current.price,
-                magnitude_pct,
-                elapsed: total_elapsed,
-                recommendation: rec,
-            })
-        } else {
-            None
-        }
+impl SignalEngine for AiSignalEngine {
+    /// Evaluates once per closed 1-minute bar and fires only when the model's
+    /// call changes — see [`closed_bars_at_bar_open`] and [`fire_on_transition`].
+    fn evaluate(&self, window: &MarketWindow<'_>) -> Option<Signal> {
+        let closes = closed_bars_at_bar_open(window.history, &window.current)?;
+        let (recommendation, reason) = fire_on_transition(&closes, |c| self.model_rule(c))?;
+        Some(Signal {
+            pair: window.pair.clone(),
+            price: window.current.price,
+            recommendation,
+            reason,
+        })
     }
 }
 
@@ -560,8 +638,8 @@ mod tests {
     use bot_core::market::{Pair, TradeRecommendation};
 
     use crate::engine::{
-        calculate_macd, calculate_rsi, extract_minute_buckets, SignalEngine,
-        TwapSignalEngine,
+        calculate_macd, calculate_rsi, closed_bars_at_bar_open, extract_minute_buckets,
+        fire_on_transition, QuantSignalEngine, SignalEngine, SignalReason, TwapSignalEngine,
     };
     use bot_core::market::{MarketWindow, PricePoint};
 
@@ -661,8 +739,11 @@ mod tests {
         let hist = [point(dec!(100), 0, 0, 0)];
         let snapshot = window(point(dec!(105), 0, 1, 0), &hist);
         let signal = e.evaluate(&snapshot).expect("expected a signal to fire");
-        assert_eq!(signal.magnitude_pct, dec!(5.0000));
-        assert_eq!(signal.elapsed, TimeDelta::seconds(60));
+        let SignalReason::TwapDeviation { deviation_pct, span, .. } = signal.reason else {
+            panic!("expected a TWAP reason, got {:?}", signal.reason);
+        };
+        assert_eq!(deviation_pct, dec!(5.0000));
+        assert_eq!(span, TimeDelta::seconds(60));
         assert_eq!(signal.recommendation, TradeRecommendation::Sell);
     }
 
@@ -673,7 +754,10 @@ mod tests {
         let hist = [point(dec!(100), 0, 0, 0)];
         let snapshot = window(point(dec!(95), 0, 1, 0), &hist);
         let signal = e.evaluate(&snapshot).expect("expected a signal to fire");
-        assert_eq!(signal.magnitude_pct, dec!(-5.0000));
+        assert!(matches!(
+            signal.reason,
+            SignalReason::TwapDeviation { deviation_pct, .. } if deviation_pct == dec!(-5.0000)
+        ));
         assert_eq!(signal.recommendation, TradeRecommendation::Buy);
     }
 
@@ -766,12 +850,122 @@ mod tests {
         let hist = [point(dec!(100), 0, 0, 0)];
         let snapshot = window(point(dec!(105), 0, 0, 0), &hist);
         let signal = e.evaluate(&snapshot).expect("expected a signal to fire");
-        assert_eq!(signal.elapsed, TimeDelta::zero());
+        assert!(matches!(signal.reason, SignalReason::TwapDeviation { span, .. } if span == TimeDelta::zero()));
     }
 
     #[test]
     fn test_calculate_rsi_period_zero_does_not_panic() {
         let prices = vec![dec!(100), dec!(105)];
         assert_eq!(calculate_rsi(&prices, 0), None);
+    }
+
+    // ── Bar-close gating and transition firing ──────────────────────────────
+
+    #[test]
+    fn closed_bars_is_none_while_the_current_bar_is_still_forming() {
+        let hist = [point(dec!(100), 0, 0, 0), point(dec!(101), 0, 1, 10)];
+        assert_eq!(closed_bars_at_bar_open(&hist, &point(dec!(102), 0, 1, 40)), None);
+    }
+
+    #[test]
+    fn closed_bars_excludes_the_newly_opened_bar_and_fills_gaps() {
+        let hist = [point(dec!(100), 0, 0, 0), point(dec!(101), 0, 0, 50)];
+        // Minute 3 opens after a two-minute gap; minutes 1 and 2 closed flat at 101.
+        let closes = closed_bars_at_bar_open(&hist, &point(dec!(105), 0, 3, 5));
+        assert_eq!(closes, Some(vec![dec!(101), dec!(101), dec!(101)]));
+    }
+
+    #[test]
+    fn closed_bars_is_none_without_history() {
+        assert_eq!(closed_bars_at_bar_open(&[], &point(dec!(100), 0, 0, 0)), None);
+    }
+
+    /// Fake rule: Buy above 100, Sell below 100 — isolates the transition logic.
+    fn above_or_below_100(closes: &[Decimal]) -> Option<(TradeRecommendation, ())> {
+        let last = *closes.last()?;
+        if last > dec!(100) {
+            Some((TradeRecommendation::Buy, ()))
+        } else if last < dec!(100) {
+            Some((TradeRecommendation::Sell, ()))
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn transition_fires_when_condition_first_becomes_true() {
+        let fired = fire_on_transition(&[dec!(100), dec!(101)], above_or_below_100);
+        assert_eq!(fired.map(|(rec, _)| rec), Some(TradeRecommendation::Buy));
+    }
+
+    #[test]
+    fn transition_is_silent_while_condition_persists() {
+        assert!(fire_on_transition(&[dec!(101), dec!(102)], above_or_below_100).is_none());
+    }
+
+    #[test]
+    fn transition_fires_when_direction_flips() {
+        let fired = fire_on_transition(&[dec!(101), dec!(99)], above_or_below_100);
+        assert_eq!(fired.map(|(rec, _)| rec), Some(TradeRecommendation::Sell));
+    }
+
+    #[test]
+    fn transition_fires_on_first_bar_when_condition_already_true() {
+        let fired = fire_on_transition(&[dec!(101)], above_or_below_100);
+        assert_eq!(fired.map(|(rec, _)| rec), Some(TradeRecommendation::Buy));
+    }
+
+    /// One tick per minute at second 0, starting 00:00.
+    fn minute_series(closes: &[Decimal]) -> Vec<PricePoint> {
+        closes
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| point(p, 0, i as u32, 0))
+            .collect()
+    }
+
+    /// 45 minutes of steep decline (-1/min) then a decelerating decline
+    /// (-0.1/min): RSI stays deeply oversold while MACD turns up through its
+    /// signal line — the textbook oversold-bounce Buy setup.
+    fn oversold_bounce_closes() -> Vec<Decimal> {
+        let mut closes: Vec<Decimal> = (0..45).map(|i| dec!(200) - Decimal::from(i)).collect();
+        let mut last = *closes.last().unwrap();
+        for _ in 0..14 {
+            last -= dec!(0.1);
+            closes.push(last);
+        }
+        closes
+    }
+
+    #[test]
+    fn quant_fires_one_buy_per_setup_not_one_per_bar() {
+        let e = QuantSignalEngine::new(14, 12, 26, 9);
+        let pts = minute_series(&oversold_bounce_closes());
+
+        let signals: Vec<_> = (1..pts.len())
+            .filter_map(|i| e.evaluate(&window(pts[i], &pts[..i])))
+            .collect();
+
+        assert_eq!(signals.len(), 1, "expected exactly one signal, got {signals:?}");
+        let s = &signals[0];
+        assert_eq!(s.recommendation, TradeRecommendation::Buy);
+        let SignalReason::Momentum { rsi, macd_histogram } = s.reason else {
+            panic!("expected a Momentum reason, got {:?}", s.reason);
+        };
+        assert!(rsi < dec!(30), "RSI {rsi} should be oversold");
+        assert!(macd_histogram > Decimal::ZERO, "histogram {macd_histogram} should be positive");
+    }
+
+    #[test]
+    fn quant_does_not_fire_mid_bar() {
+        let e = QuantSignalEngine::new(14, 12, 26, 9);
+        let pts = minute_series(&oversold_bounce_closes());
+        let fired_at = (1..pts.len())
+            .find(|&i| e.evaluate(&window(pts[i], &pts[..i])).is_some())
+            .expect("fixture must produce a signal at some bar open");
+
+        // Same history, but the current tick lands inside the last closed bar's minute.
+        let mid_bar = point(pts[fired_at - 1].price, 0, (fired_at - 1) as u32, 30);
+        assert!(e.evaluate(&window(mid_bar, &pts[..fired_at])).is_none());
     }
 }

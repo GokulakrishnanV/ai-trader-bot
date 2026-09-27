@@ -1,3 +1,4 @@
+use crate::describe::describe_signal;
 use crate::notifier::{Channel, Notification, NotificationKind, Notifier, NotifyError};
 use async_trait::async_trait;
 use bot_core::clock::{Clock, SystemClock};
@@ -64,12 +65,8 @@ impl<C: Clock> Notifier for FileLoggerNotifier<C> {
         let line = match &msg.kind {
             NotificationKind::Signal(s) => {
                 self.signal_count.fetch_add(1, Ordering::Relaxed);
-                format!(
-                    "[{}] SIGNAL: magnitude_pct={}, elapsed_secs={}\n",
-                    timestamp,
-                    s.magnitude_pct,
-                    s.elapsed.num_seconds()
-                )
+                // One line per signal keeps the log greppable.
+                format!("[{}] SIGNAL: {}\n", timestamp, describe_signal(s).replace('\n', " | "))
             }
             NotificationKind::System(s) => {
                 format!("[{}] SYSTEM: {}\n", timestamp, s)

@@ -584,7 +584,7 @@ mod tests {
     use rust_decimal_macros::dec;
     use sqlx::sqlite::SqlitePoolOptions;
     use bot_core::market::TradeRecommendation;
-    use signal::engine::Signal;
+    use signal::engine::{Signal, SignalReason};
 
     #[tokio::test]
     async fn test_risk_management_stop_loss() {
@@ -600,11 +600,10 @@ mod tests {
         // 1. Send a BUY signal at $2000 (spends quote USDC to acquire base WETH)
         let pair = Pair("WETH/USDC".to_string());
         let buy_signal = Signal {
-            magnitude_pct: dec!(-5.0),
             recommendation: TradeRecommendation::Buy,
             pair: pair.clone(),
             price: dec!(2000.0),
-            elapsed: chrono::TimeDelta::try_seconds(1).unwrap(),
+            reason: SignalReason::Model { prob_up: None },
         };
         trader.execute(&buy_signal).await.unwrap();
 
@@ -686,11 +685,10 @@ mod tests {
         
         // Buy at $2000
         let buy_signal = Signal {
-            magnitude_pct: dec!(-5.0),
             recommendation: TradeRecommendation::Buy,
             pair: pair.clone(),
             price: dec!(2000.0),
-            elapsed: chrono::TimeDelta::try_seconds(1).unwrap(),
+            reason: SignalReason::Model { prob_up: None },
         };
         trader.execute(&buy_signal).await.unwrap();
 
@@ -747,11 +745,10 @@ mod tests {
 
         let pair = Pair("WETH/USDC".to_string());
         let buy_signal = Signal {
-            magnitude_pct: dec!(-5.0),
             recommendation: TradeRecommendation::Buy,
             pair: pair.clone(),
             price: dec!(2000.0),
-            elapsed: chrono::TimeDelta::try_seconds(1).unwrap(),
+            reason: SignalReason::Model { prob_up: None },
         };
         trader.execute(&buy_signal).await.unwrap();
 
@@ -778,11 +775,10 @@ mod tests {
         
         // Signal with zero price
         let zero_price_signal = Signal {
-            magnitude_pct: dec!(-5.0),
             recommendation: TradeRecommendation::Buy,
             pair: pair.clone(),
             price: Decimal::ZERO,
-            elapsed: chrono::TimeDelta::try_seconds(1).unwrap(),
+            reason: SignalReason::Model { prob_up: None },
         };
         assert!(matches!(
             trader.execute(&zero_price_signal).await,
@@ -791,11 +787,10 @@ mod tests {
 
         // Signal with negative price
         let neg_price_signal = Signal {
-            magnitude_pct: dec!(-5.0),
             recommendation: TradeRecommendation::Buy,
             pair: pair.clone(),
             price: dec!(-100.0),
-            elapsed: chrono::TimeDelta::try_seconds(1).unwrap(),
+            reason: SignalReason::Model { prob_up: None },
         };
         assert!(matches!(
             trader.execute(&neg_price_signal).await,
@@ -893,11 +888,10 @@ mod tests {
         // Initial state: 0 WETH, 10000 USDC.
         // Selling WETH when holding 0 WETH must return InsufficientFunds
         let sell_signal = Signal {
-            magnitude_pct: dec!(5.0),
             recommendation: TradeRecommendation::Sell,
             pair: pair.clone(),
             price: dec!(2000.0),
-            elapsed: chrono::TimeDelta::try_seconds(1).unwrap(),
+            reason: SignalReason::Model { prob_up: None },
         };
         let res = trader.execute(&sell_signal).await;
         assert!(matches!(res, Err(ExecutionError::InsufficientFunds(_))));

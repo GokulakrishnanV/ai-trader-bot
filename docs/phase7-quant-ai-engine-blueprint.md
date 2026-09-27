@@ -13,6 +13,7 @@ Technical indicator evaluation over 1-minute price buckets aggregated from the r
 - **MACD (Moving Average Convergence Divergence)**:
   - Evaluates Fast EMA (12), Slow EMA (26), and Signal EMA (9).
 - **Signal Logic**: Fires Buy recommendation on bullish momentum divergence and Sell recommendation on overbought exhaustion.
+- **Firing discipline**: Indicators are evaluated only on closed 1-minute bars, and a signal fires only on the bar where its setup first appears (level → event). One market setup yields one alert/order, not one per tick. Each `Signal` carries a `SignalReason` (RSI + MACD histogram, TWAP deviation, or model probability) that alerts render in plain language.
 
 ### 2. `AiSignalEngine` (ONNX Runtime)
 Machine learning inference embedded directly into the Rust process using Microsoft ONNX Runtime (`ort` crate):
