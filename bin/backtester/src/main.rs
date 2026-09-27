@@ -193,6 +193,22 @@ async fn main() -> Result<()> {
     print_report(&args, &pair, (&first, &last, tick_count), &trader, &samples).await
 }
 
+/// The engine and the parameters that apply to it, for the report header.
+fn engine_label(args: &Args) -> String {
+    match args.engine {
+        EngineKind::Quant => format!(
+            "Quant engine, {}-min bars, RSI {}/{}",
+            args.bar_minutes, args.rsi_oversold, args.rsi_overbought
+        ),
+        EngineKind::Trend => format!(
+            "Trend engine, {}-bar average of {}-min bars",
+            args.sma_bars, args.bar_minutes
+        ),
+        EngineKind::Twap => format!("TWAP engine, {}% threshold", args.twap_threshold_pct),
+        EngineKind::Ai => format!("AI engine, model {}", args.model.display()),
+    }
+}
+
 /// Writes one CSV row per labelled bar: `bar_open_utc, <features...>, up` (1/0).
 fn write_training_rows(path: &PathBuf, ticks: &[Tick]) -> Result<()> {
     let (first_minute, closes) = export::minute_closes(ticks).context("no ticks to export")?;
@@ -408,12 +424,9 @@ async fn print_report(
     let pct = |d: Decimal| format!("{:+}%", d.round_dp(2));
     println!();
     println!(
-        "Backtest: {} | {:?} engine, {}-min bars, RSI {}/{} | {} → {} UTC ({:.1} days, {} ticks)",
+        "Backtest: {} | {} | {} → {} UTC ({:.1} days, {} ticks)",
         pair.0,
-        args.engine,
-        args.bar_minutes,
-        args.rsi_oversold,
-        args.rsi_overbought,
+        engine_label(args),
         first.ts.to_rfc3339(),
         last.ts.to_rfc3339(),
         days,

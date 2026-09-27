@@ -20,7 +20,7 @@ cargo build --release -p backtester
 | `--data` | Archive files or directories (`.csv.gz` / `.csv` from the archiver). |
 | `--db` | A SQLite database whose `ticks` table is replayed as well. |
 | `--price-multiplier` | Converts stored prices to quote-per-base. Recordings made before on-chain pool discovery (everything up to 2026-09-16) stored raw pool ratios; for WETH/USDC use `1000000000000` (10^(18−6)). New recordings need `1`. |
-| `--engine` | `quant` (what `botd` runs), `twap`, or `ai` (with `--model`). |
+| `--engine` | `quant` (what `botd` runs), `trend` (with `--sma-bars`; daily = `--bar-minutes 1440`), `twap`, or `ai` (with `--model`). |
 | `--fee` | Cost per fill as a fraction. The pool is the 0.05% tier; `0.001` adds an allowance for slippage and gas. The default `0.003` is deliberately pessimistic. |
 | `--from` / `--to` | Restrict to a UTC window, RFC 3339 (e.g. `2026-09-01T00:00:00Z`). |
 | `--stop-loss-pct` / `--max-drawdown-pct` | Same risk limits as `botd`. |
@@ -32,7 +32,7 @@ Fired signals are written one per line to `--signals-log` (default `backtest_sig
 - `scripts/fetch_binance_klines.sh ETHUSDC 2025-09 2026-08` downloads verified Binance 1-minute candles into `data/history/binance/`; replay them with `--klines data/history/binance`.
 - `scripts/tune_quant.sh` sweeps Quant settings on a training window only and writes `data/history/tune_train.csv`. Pick from that table with a rule fixed in advance, then judge the chosen setting once on a later window (`--from`/`--to`).
 - `--export-features <csv>` writes AI training rows; see `ai_engine/train.py`.
-- Findings so far: `docs/research/2026-09-quant-and-ai-evaluation.md`.
+- Findings so far: `docs/research/2026-09-quant-and-ai-evaluation.md`, `docs/research/2026-09-trend-following-evaluation.md`.
 
 ## Reading the report
 
